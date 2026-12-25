@@ -654,7 +654,8 @@ final class IKEv2Session {
         signedOctets.append(IKEv2Keys.prf(alg: prfAlg, key: skPi, data: idiBody))
 
         let keyPad = Data("Key Pad for IKEv2".utf8)
-        let authKey = IKEv2Keys.prf(alg: prfAlg, key: msk.prefix(32), data: keyPad)
+        // RFC 7296 §2.16: use the full 64-byte MSK as Shared Secret for EAP AUTH payload
+        let authKey = IKEv2Keys.prf(alg: prfAlg, key: msk, data: keyPad)
         let mac = IKEv2Keys.prf(alg: prfAlg, key: authKey, data: signedOctets)
         return Data([0x02, 0x00, 0x00, 0x00]) + mac // AUTH_METHOD = 2 (Shared Key MIC)
     }
