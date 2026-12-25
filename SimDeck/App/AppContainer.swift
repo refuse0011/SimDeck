@@ -8,6 +8,7 @@ final class AppContainer: ObservableObject {
     let reminderScheduler: ReminderScheduler
     let bleReader: BLEReaderManager
     let usbReader: USBSmartCardReaderManager
+    let voWiFiManager: VoWiFiManager
     let gatewayClient: GatewayClient
     let bonjourBrowser: BonjourServiceBrowser
     let voWiFiEngine: any VoWiFiEngineProtocol
@@ -18,6 +19,7 @@ final class AppContainer: ObservableObject {
         self.reminderScheduler = ReminderScheduler()
         self.bleReader = BLEReaderManager()
         self.usbReader = USBSmartCardReaderManager()
+        self.voWiFiManager = VoWiFiManager()
         self.gatewayClient = GatewayClient(keychain: keychain)
         self.bonjourBrowser = BonjourServiceBrowser()
         self.voWiFiEngine = StubVoWiFiEngine()

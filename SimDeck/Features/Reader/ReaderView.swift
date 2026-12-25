@@ -3,6 +3,7 @@ import SwiftUI
 struct ReaderView: View {
     @ObservedObject var bleReader: BLEReaderManager
     @ObservedObject var usbReader: USBSmartCardReaderManager
+    @ObservedObject var voWiFiManager: VoWiFiManager
 
     @State private var showingScanner = false
     @State private var showFullEID = false
@@ -234,56 +235,86 @@ struct ReaderView: View {
     // MARK: - Wi-Fi Calling Strip
 
     private var voWiFiStatusStrip: some View {
-        let stages = ["解析", "IKE", "认证", "隧道", "IMS", "就绪"]
-        return VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Image(systemName: "globe")
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(voWiFiManager.completedStageIndex >= 1 ? .green : Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Wi-Fi 通话")
                         .font(.subheadline.weight(.semibold))
-                    if let plmn = usbReader.euiccInfo.activePLMN {
+                    if let identity = usbReader.usimIdentity {
+                        Text("PLMN \(identity.plmn) · \(voWiFiManager.effectiveEPDGHost(for: identity))")
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else if let plmn = usbReader.euiccInfo.activePLMN {
                         Text("PLMN \(plmn)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
                     } else {
-                        Text("协议栈待接入（阶段 3）")
+                        Text(voWiFiManager.statusSummary)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
                 Spacer()
-                Text("已读卡")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(Color(.tertiarySystemFill))
-                    .clipShape(Capsule())
-                Toggle("", isOn: .constant(false))
-                    .labelsHidden()
-                    .disabled(true)
+                if voWiFiManager.isRunning {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(voWiFiManager.completedStageIndex >= 1 ? "链路已通" : (voWiFiManager.failedStage != nil ? "探测失败" : "已读卡"))
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(
+                            voWiFiManager.completedStageIndex >= 1 ? .green :
+                            (voWiFiManager.failedStage != nil ? .red : .secondary)
+                        )
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(Capsule())
+                }
+                Toggle("", isOn: Binding(
+                    get: { voWiFiManager.isEnabled },
+                    set: { newVal in
+                        if newVal {
+                            Task { await voWiFiManager.startHandshake(identity: usbReader.usimIdentity) }
+                        } else {
+                            voWiFiManager.stop()
+                        }
+                    }
+                ))
+                .labelsHidden()
+                .disabled(voWiFiManager.isRunning || usbReader.usimIdentity == nil)
             }
 
             HStack(spacing: 0) {
-                ForEach(Array(stages.enumerated()), id: \.offset) { idx, label in
+                ForEach(VoWiFiStage.allCases, id: \.rawValue) { stage in
+                    let isDone = stage.rawValue <= voWiFiManager.completedStageIndex
+                    let isActive = voWiFiManager.activeStage == stage
+                    let isFailed = voWiFiManager.failedStage == stage
+                    let dotColor: Color = isFailed ? .red : (isDone ? .green : (isActive ? Color.accentColor : Color(.tertiarySystemFill)))
                     VStack(spacing: 6) {
                         HStack(spacing: 0) {
                             Rectangle()
-                                .fill(idx == 0 ? Color.clear : Color(.separator).opacity(0.4))
-                                .frame(height: 1)
+                                .fill(stage.rawValue == 0 ? Color.clear : (isDone ? Color.green.opacity(0.6) : Color(.separator).opacity(0.4)))
+                                .frame(height: 1.5)
                             Circle()
-                                .fill(Color(.tertiarySystemFill))
-                                .frame(width: 8, height: 8)
+                                .fill(dotColor)
+                                .frame(width: isActive ? 10 : 8, height: isActive ? 10 : 8)
                             Rectangle()
-                                .fill(idx == stages.count - 1 ? Color.clear : Color(.separator).opacity(0.4))
-                                .frame(height: 1)
+                                .fill(stage.rawValue == VoWiFiStage.allCases.count - 1 ? Color.clear : (stage.rawValue < voWiFiManager.completedStageIndex ? Color.green.opacity(0.6) : Color(.separator).opacity(0.4)))
+                                .frame(height: 1.5)
                         }
-                        Text(label)
+                        Text(stage.shortLabel)
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(isDone || isActive ? .primary : .secondary)
                     }
                 }
+            }
+
+            if voWiFiManager.statusSummary != "未启动" {
+                Text(voWiFiManager.statusSummary)
+                    .font(.caption2)
+                    .foregroundStyle(voWiFiManager.failedStage != nil ? .red : .secondary)
             }
         }
         .padding(14)

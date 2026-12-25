@@ -10,7 +10,7 @@ struct RootTabView: View {
                     Label("卡片", systemImage: "simcard.2")
                 }
 
-            ReaderView(bleReader: container.bleReader, usbReader: container.usbReader)
+            ReaderView(bleReader: container.bleReader, usbReader: container.usbReader, voWiFiManager: container.voWiFiManager)
                 .tabItem {
                     Label("读卡器", systemImage: "wave.3.right")
                 }
@@ -20,7 +20,7 @@ struct RootTabView: View {
                     Label("网关", systemImage: "network")
                 }
 
-            VoWiFiView()
+            VoWiFiView(usbReader: container.usbReader, voWiFiManager: container.voWiFiManager)
                 .tabItem {
                     Label("VoWiFi", systemImage: "phone.badge.waveform")
                 }

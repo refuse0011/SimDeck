@@ -49,6 +49,7 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var connectedSlotName: String?
     @Published private(set) var isBusy = false
     @Published private(set) var euiccInfo = EUICCInfo()
+    @Published private(set) var usimIdentity: USIMIdentity?
     @Published private(set) var profiles: [EUICCProfile] = []
     @Published private(set) var atrHex: String?
     @Published private(set) var fallbackICCID: String?
@@ -108,6 +109,7 @@ final class USBSmartCardReaderManager: ObservableObject {
     func disconnect() {
         connectedSlotName = nil
         euiccInfo = EUICCInfo()
+        usimIdentity = nil
         profiles = []
         atrHex = nil
         fallbackICCID = nil
@@ -147,12 +149,14 @@ final class USBSmartCardReaderManager: ObservableObject {
             var logs: [String] = []
             let result = try await withCardSession(slotName: slotName) { card, atr in
                 var info = EUICCInfo()
+                var identity: USIMIdentity? = nil
                 var fallbackICCID: String? = nil
 
-                // 1. Optional: read active PLMN from USIM EF_IMSI
-                if let plmn = try? await Self.readActivePLMN(card: card) {
-                    info.activePLMN = plmn
-                    logs.append("PLMN: \(plmn)")
+                // 1. Optional: read active USIM identity (IMSI / MCC / MNC / PLMN)
+                if let id = try? await Self.readUSIMIdentity(card: card) {
+                    identity = id
+                    info.activePLMN = id.plmn
+                    logs.append("PLMN: \(id.plmn) (IMSI len=\(id.imsi.count))")
                 }
 
                 // 2. Optional: fallback EF_ICCID
@@ -214,16 +218,17 @@ final class USBSmartCardReaderManager: ObservableObject {
                     logs.append("Profiles raw(\(listResp.count)B): \(Self.hexPreview(listResp))")
                 }
 
-                return (atr, info, parsedProfiles, fallbackICCID)
+                return (atr, info, identity, parsedProfiles, fallbackICCID)
             }
 
             self.debugLogs = logs
             self.connectedSlotName = slotName
             self.atrHex = result.0
             self.euiccInfo = result.1
-            self.profiles = result.2
-            self.fallbackICCID = result.3
-            self.statusMessage = "已读卡 · \(result.2.count) 个 Profile"
+            self.usimIdentity = result.2
+            self.profiles = result.3
+            self.fallbackICCID = result.4
+            self.statusMessage = "已读卡 · \(result.3.count) 个 Profile"
         } catch {
             self.lastError = error.localizedDescription
             self.statusMessage = error.localizedDescription
@@ -819,7 +824,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         return EUICCHelper.decodeICCID(bin.data)
     }
 
-    private static func readActivePLMN(card: TKSmartCard) async throws -> String? {
+    private static func readUSIMIdentity(card: TKSmartCard) async throws -> USIMIdentity? {
         let sel = try await transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.usimAID, le: nil)
         guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else { return nil }
         let imsiEF = try await transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x00, p2: 0x0C, data: Data([0x6F, 0x07]), le: nil)
@@ -827,14 +832,21 @@ final class USBSmartCardReaderManager: ObservableObject {
         let bin = try await transmit(card: card, cla: 0x00, ins: 0xB0, p1: 0x00, p2: 0x00, data: nil, le: 9)
         guard bin.sw == 0x9000, bin.data.count >= 5 else { return nil }
 
-        // First digit is high nibble of byte 1; next digits are swapped nibbles of bytes 2..4
+        let byteLen = min(Int(bin.data[0]), bin.data.count - 1)
+        guard byteLen >= 4 else { return nil }
+
+        // First digit is high nibble of byte 1; remaining digits are swapped nibbles of bytes 2...byteLen
         var digits = ""
         digits.append(String((bin.data[1] >> 4) & 0x0F))
-        for i in 2..<5 {
-            digits.append(String(bin.data[i] & 0x0F))
-            digits.append(String((bin.data[i] >> 4) & 0x0F))
+        for i in 2...byteLen {
+            let low = bin.data[i] & 0x0F
+            let high = (bin.data[i] >> 4) & 0x0F
+            if low <= 9 { digits.append(String(low)) }
+            if high <= 9 { digits.append(String(high)) }
         }
-        guard digits.count >= 5 else { return nil }
-        return String(digits.prefix(5))
+        guard digits.count >= 6 else { return nil }
+        let mcc = String(digits.prefix(3))
+        let mnc = String(digits.dropFirst(3).prefix(2))
+        return USIMIdentity(imsi: digits, mcc: mcc, mnc: mnc)
     }
 }
