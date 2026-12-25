@@ -123,6 +123,10 @@ final class IMSClient {
     private let clientSPIC: UInt32 = UInt32.random(in: 0x10000...0xFFFF_FFFE)
     private let clientSPIS: UInt32 = UInt32.random(in: 0x10000...0xFFFF_FFFE)
 
+    private let iWlanNodeID: String = {
+        let b = (0..<5).map { _ in String(format: "%02x", UInt8.random(in: 0...255)) }.joined()
+        return "02" + b
+    }()
     private var callID = UUID().uuidString.lowercased()
     private var fromTag = String(UUID().uuidString.prefix(8)).lowercased()
     private var cseq = 1
@@ -335,6 +339,7 @@ final class IMSClient {
                     )
                 }
                 log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
+                log("   REQ #2 auth: \(authHeader)")
                 throw IMSClientError.rejected(parsed2.statusCode, parsed2.reason)
             } else {
                 let req2 = buildRegister(
@@ -361,6 +366,7 @@ final class IMSClient {
                     )
                 }
                 log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
+                log("   REQ #2 auth: \(authHeader)")
                 throw IMSClientError.rejected(parsed2.statusCode, parsed2.reason)
             }
         }
@@ -499,7 +505,7 @@ final class IMSClient {
             "Supported: \(securityVerify != nil ? "path, gruu, sec-agree" : "sec-agree")",
             "Require: sec-agree",
             "Proxy-Require: sec-agree",
-            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000",
+            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
             "Authorization: \(authHeader)"
         ]
         if let securityClient {
