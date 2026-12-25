@@ -156,10 +156,20 @@ final class IMSClient {
         let impi = "\(identity.imsi)@\(homeDomain)"
         let impu = "sip:\(identity.imsi)@\(homeDomain)"
 
+        let cacheKey = "simdeck.last_pcscf.\(identity.plmn)"
+        var orderedPCSCF = tunnel.pcscfAddresses
+        if let preferred = UserDefaults.standard.string(forKey: cacheKey),
+           let idx = orderedPCSCF.firstIndex(of: preferred), idx > 0 {
+            orderedPCSCF.remove(at: idx)
+            orderedPCSCF.insert(preferred, at: 0)
+        }
+
         var lastError: Error?
-        for pcscfIP in tunnel.pcscfAddresses {
+        for pcscfIP in orderedPCSCF {
             do {
-                return try await registerWithPCSCF(pcscfIP: pcscfIP, homeDomain: homeDomain, impi: impi, impu: impu)
+                let res = try await registerWithPCSCF(pcscfIP: pcscfIP, homeDomain: homeDomain, impi: impi, impu: impu)
+                UserDefaults.standard.set(pcscfIP, forKey: cacheKey)
+                return res
             } catch {
                 lastError = error
                 log("⚠️ P-CSCF \(pcscfIP) 失败：\(error.localizedDescription)")

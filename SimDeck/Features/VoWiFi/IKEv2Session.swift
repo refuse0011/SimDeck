@@ -107,42 +107,60 @@ final class IKEv2Session {
         var priv256: P256.KeyAgreement.PrivateKey? = privKey
         var priv384: P384.KeyAgreement.PrivateKey? = nil
         var privMODP: MODPDHKeyPair? = nil
+        var activeCookie: Data? = nil
+        var activePubBytes: Data = pubRaw
 
         var payloads = parsePayloads(from: finalSAInitResp)
 
-        // If ePDG replies INVALID_KE_PAYLOAD asking for DH Group 2, 5, 14, or 20, retry automatically!
-        if let invalidKE = payloads.first(where: { $0.type == 41 && $0.body.count >= 6 && readUInt16($0.body, at: 2) == 17 }) {
-            let wantedDH = readUInt16(invalidKE.body, at: 4)
-            log("ℹ️ ePDG 要求切换 DH Group \(wantedDH)")
-            if wantedDH == 20 {
-                let p384 = P384.KeyAgreement.PrivateKey()
-                priv384 = p384
-                priv256 = nil
-                activeDHGroup = 20
-                let retryPkt = buildSAInitRequest(publicKeyXY: p384.publicKey.rawRepresentation, dhGroup: 20)
-                initRequestBytes = retryPkt
-                log("→ 自动重试 IKE_SA_INIT (DH Group 20 / ECP-384)…")
-                finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(DH20)")
-                initResponseBytes = finalSAInitResp
-                spiR = finalSAInitResp.subdata(in: 8..<16)
-                payloads = parsePayloads(from: finalSAInitResp)
-            } else if wantedDH == 2 || wantedDH == 5 || wantedDH == 14 {
-                guard let kp = MODPDHKeyPair.generate(group: wantedDH) else {
-                    throw IKEv2SessionError.invalidResponse("生成 DH Group \(wantedDH) 密钥失败")
+        // Handle COOKIE (16390) and INVALID_KE_PAYLOAD (17) in any order (up to 3 retries)
+        for _ in 0..<3 {
+            var didRetry = false
+
+            if let cookieNotify = payloads.first(where: { $0.type == 41 && $0.body.count >= 4 && readUInt16($0.body, at: 2) == 16390 }) {
+                let cookieVal = cookieNotify.body.subdata(in: 4..<cookieNotify.body.count)
+                if activeCookie != cookieVal {
+                    activeCookie = cookieVal
+                    log("ℹ️ ePDG 要求携带 COOKIE (16390, \(cookieVal.count)B)，自动重发 IKE_SA_INIT…")
+                    let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: activeCookie)
+                    initRequestBytes = retryPkt
+                    finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(COOKIE)")
+                    initResponseBytes = finalSAInitResp
+                    if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
+                    payloads = parsePayloads(from: finalSAInitResp)
+                    didRetry = true
                 }
-                privMODP = kp
-                priv256 = nil
-                activeDHGroup = wantedDH
-                let retryPkt = buildSAInitRequest(publicKeyXY: kp.publicKeyBytes, dhGroup: wantedDH)
+            }
+
+            if !didRetry,
+               let invalidKE = payloads.first(where: { $0.type == 41 && $0.body.count >= 6 && readUInt16($0.body, at: 2) == 17 }) {
+                let wantedDH = readUInt16(invalidKE.body, at: 4)
+                log("ℹ️ ePDG 要求切换 DH Group \(wantedDH)")
+                if wantedDH == 20 {
+                    let p384 = P384.KeyAgreement.PrivateKey()
+                    priv384 = p384; priv256 = nil; privMODP = nil
+                    activeDHGroup = 20
+                    activePubBytes = p384.publicKey.rawRepresentation
+                } else if wantedDH == 2 || wantedDH == 5 || wantedDH == 14 {
+                    guard let kp = MODPDHKeyPair.generate(group: wantedDH) else {
+                        throw IKEv2SessionError.invalidResponse("生成 DH Group \(wantedDH) 密钥失败")
+                    }
+                    privMODP = kp; priv256 = nil; priv384 = nil
+                    activeDHGroup = wantedDH
+                    activePubBytes = kp.publicKeyBytes
+                } else {
+                    throw IKEv2SessionError.notifyError("INVALID_KE_PAYLOAD (17) — ePDG 要求 DH Group \(wantedDH)")
+                }
+                let retryPkt = buildSAInitRequest(publicKeyXY: activePubBytes, dhGroup: activeDHGroup, cookie: activeCookie)
                 initRequestBytes = retryPkt
-                log("→ 自动重试 IKE_SA_INIT (DH Group \(wantedDH) / MODP-\(kp.byteLength * 8))…")
+                log("→ 自动重试 IKE_SA_INIT (DH Group \(wantedDH))…")
                 finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(DH\(wantedDH))")
                 initResponseBytes = finalSAInitResp
-                spiR = finalSAInitResp.subdata(in: 8..<16)
+                if finalSAInitResp.count >= 16 { spiR = finalSAInitResp.subdata(in: 8..<16) }
                 payloads = parsePayloads(from: finalSAInitResp)
-            } else {
-                throw IKEv2SessionError.notifyError("INVALID_KE_PAYLOAD (17) — ePDG 要求 DH Group \(wantedDH)")
+                didRetry = true
             }
+
+            if !didRetry { break }
         }
 
         for p in payloads where p.type == 41 {
@@ -629,7 +647,7 @@ final class IKEv2Session {
 
     // MARK: - Packet builders
 
-    private func buildSAInitRequest(publicKeyXY: Data, dhGroup: UInt16 = 19) -> Data {
+    private func buildSAInitRequest(publicKeyXY: Data, dhGroup: UInt16 = 19, cookie: Data? = nil) -> Data {
         // Broad 3GPP-compatible proposal #1: AES-256/128-CBC + 3DES + PRF-SHA256/384/SHA1 + INTEG-SHA256/384/SHA1 + DH 19/20/14/5/2
         let transforms: [[UInt8]] = [
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00], // ENCR AES-CBC-256
@@ -679,13 +697,21 @@ final class IKEv2Session {
         var natDst = Data([0x00, 0x00, UInt8((natDstLen >> 8) & 0xFF), UInt8(natDstLen & 0xFF), 0x00, 0x00, 0x40, 0x05])
         natDst.append(natDstHash)
 
-        let body = sa + ke + ni + natSrc + natDst
+        var body = Data()
+        var firstNext: UInt8 = 33 // SA
+        if let cookie {
+            let cLen = 8 + cookie.count
+            body.append(contentsOf: [33, 0x00, UInt8((cLen >> 8) & 0xFF), UInt8(cLen & 0xFF), 0x00, 0x00, 0x40, 0x06]) // COOKIE (16390), next=SA
+            body.append(cookie)
+            firstNext = 41 // Notify
+        }
+        body.append(sa + ke + ni + natSrc + natDst)
         let total = 28 + body.count
         var hdr = Data()
         hdr.append(spiI)
         hdr.append(Data(repeating: 0, count: 8))
         hdr.append(contentsOf: [
-            33, 0x20, 34, 0x08,
+            firstNext, 0x20, 34, 0x08,
             0x00, 0x00, 0x00, 0x00,
             UInt8((total >> 24) & 0xFF),
             UInt8((total >> 16) & 0xFF),
@@ -971,10 +997,14 @@ final class IKEv2Session {
     private func infoNotifyDescription(_ body: Data) -> String? {
         guard body.count >= 4 else { return nil }
         let code = readUInt16(body, at: 2)
-        if code >= 16384 {
-            return "Notify(\(code))"
+        switch code {
+        case 16388: return "NAT_DETECTION_SOURCE_IP (16388)"
+        case 16389: return "NAT_DETECTION_DESTINATION_IP (16389)"
+        case 16390: return "COOKIE (16390)"
+        case 16406: return "REDIRECT (16406)"
+        default:
+            return code >= 16384 ? "Notify(\(code))" : nil
         }
-        return nil
     }
 
     private func readUInt16(_ data: Data, at idx: Int) -> UInt16 {
