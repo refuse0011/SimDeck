@@ -304,6 +304,7 @@ final class IMSClient {
 
             let authHeader = "Digest " + authParts.joined(separator: ", ")
             let secServerHeader = parsed1.headers["security-server"]
+            log("   401 qop=\(qop ?? "none") secServer=\(secServerHeader ?? "<none>")")
             cseq += 1
 
             if let secServerHeader, var gm = parseSecurityServer(secServerHeader, ik: ik, ck: ck) {
@@ -462,7 +463,7 @@ final class IMSClient {
     ) -> String {
         let hostToken = useIPv6 ? "[\(localIP)]" : localIP
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
-        var lines = [
+        let lines10 = [
             "REGISTER sip:\(homeDomain) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
             "Max-Forwards: 70",
@@ -472,12 +473,17 @@ final class IMSClient {
             "CSeq: \(cseq) REGISTER",
             "Contact: <sip:\(identity.imsi)@\(hostToken):\(contactPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.3gpp.smsip",
             "Expires: 3600",
-            "Supported: sec-agree",
+            "Supported: \(securityVerify != nil ? "path, gruu, sec-agree" : "sec-agree")",
             "Require: sec-agree",
             "Proxy-Require: sec-agree",
             "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000",
             "Authorization: \(authHeader)"
         ]
+        var lines = lines10
+        if securityVerify != nil {
+            lines.append("Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, UPDATE, PRACK, SUBSCRIBE, NOTIFY")
+            lines.append("User-Agent: SimDeck-IMS/1.0")
+        }
         if let securityClient {
             lines.append("Security-Client: \(securityClient)")
         }
