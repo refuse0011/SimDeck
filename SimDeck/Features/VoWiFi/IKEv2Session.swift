@@ -590,13 +590,12 @@ final class IKEv2Session {
 
     private func buildAKAIdentityResponse(eapId: UInt8, identity: String) -> Data {
         let idBytes = Data(identity.utf8)
-        // AT_IDENTITY (type=14): type(1), lenInWords(1), actualIdLen(2), idBytes, zero pad to 4B boundary
-        let paddedBodyLen = ((2 + idBytes.count + 3) / 4) * 4
-        let totalAttrLen = 2 + paddedBodyLen
+        // AT_IDENTITY (type=14): type(1) + lenInWords(1) + actualIdLen(2) + idBytes + pad to 4B multiple
+        let padCount = (4 - (idBytes.count % 4)) % 4
+        let totalAttrLen = 4 + idBytes.count + padCount
         var attr = Data([14, UInt8(totalAttrLen / 4)])
         attr.append(contentsOf: [UInt8((idBytes.count >> 8) & 0xFF), UInt8(idBytes.count & 0xFF)])
         attr.append(idBytes)
-        let padCount = paddedBodyLen - (2 + idBytes.count)
         if padCount > 0 { attr.append(Data(repeating: 0, count: padCount)) }
 
         let totalLen = 8 + attr.count
@@ -610,14 +609,13 @@ final class IKEv2Session {
     }
 
     private func buildAKAChallengeResponse(eapId: UInt8, res: Data, kAut: Data) -> Data {
-        // AT_RES (type=3): len in 4B words, 2B bitLen, res bytes, zero pad
-        let resPaddedLen = ((2 + res.count + 3) / 4) * 4
-        let atResWords = UInt8((2 + resPaddedLen) / 4)
-        var atRes = Data([3, atResWords])
+        // AT_RES (type=3): type(1) + lenInWords(1) + bitLen(2) + res + pad to 4B multiple
+        let padCount = (4 - (res.count % 4)) % 4
+        let totalResAttrLen = 4 + res.count + padCount
+        var atRes = Data([3, UInt8(totalResAttrLen / 4)])
         let bitLen = UInt16(res.count * 8)
         atRes.append(contentsOf: [UInt8((bitLen >> 8) & 0xFF), UInt8(bitLen & 0xFF)])
         atRes.append(res)
-        let padCount = resPaddedLen - (2 + res.count)
         if padCount > 0 { atRes.append(Data(repeating: 0, count: padCount)) }
 
         // AT_MAC (type=11): 5 words = 20 bytes (type(1), len(1), reserved(2), mac(16))
@@ -791,6 +789,7 @@ final class IKEv2Session {
         case 35: return "NO_ADDITIONAL_SAS (35)"
         case 43: return "TEMPORARY_FAILURE (43)"
         case 9000..<9100: return "3GPP 错误 Notify(\(code))"
+        case 10500: return "3GPP NETWORK_FAILURE (10500) — ePDG/AAA 后端拒绝或身份格式异常"
         default:
             return code < 16384 ? "Notify Error(\(code))" : nil
         }
