@@ -88,27 +88,56 @@ enum AESCBCHelper {
     }
 }
 
+struct NegotiatedSuite: Equatable {
+    var encrKeyBytes: Int = 32   // 16 (AES-128-CBC) or 32 (AES-256-CBC)
+    var prfAlg: UInt16 = 5       // 2=HMAC-SHA1, 5=HMAC-SHA2-256
+    var integAlg: UInt16 = 12    // 2=HMAC-SHA1-96, 12=HMAC-SHA2-256-128
+
+    var prfKeyBytes: Int { prfAlg == 2 ? 20 : 32 }
+    var integKeyBytes: Int { integAlg == 2 ? 20 : 32 }
+    var icvBytes: Int { integAlg == 2 ? 12 : 16 }
+
+    var summary: String {
+        let enc = encrKeyBytes == 16 ? "AES-128-CBC" : "AES-256-CBC"
+        let prf = prfAlg == 2 ? "PRF-SHA1" : "PRF-SHA256"
+        let int = integAlg == 2 ? "SHA1-96" : "SHA256-128"
+        return "\(enc) / \(prf) / \(int)"
+    }
+}
+
 struct IKEv2Keys {
-    let skD: Data   // 32 bytes
-    let skAi: Data  // 32 bytes (HMAC-SHA256-128)
-    let skAr: Data  // 32 bytes
-    let skEi: Data  // 32 bytes (AES-CBC-256)
-    let skEr: Data  // 32 bytes
-    let skPi: Data  // 32 bytes
-    let skPr: Data  // 32 bytes
+    let suite: NegotiatedSuite
+    let skD: Data
+    let skAi: Data
+    let skAr: Data
+    let skEi: Data
+    let skEr: Data
+    let skPi: Data
+    let skPr: Data
+
+    static func prf(alg: UInt16, key: Data, data: Data) -> Data {
+        let symKey = SymmetricKey(data: key)
+        if alg == 2 {
+            return Data(HMAC<Insecure.SHA1>.authenticationCode(for: data, using: symKey))
+        }
+        return Data(HMAC<SHA256>.authenticationCode(for: data, using: symKey))
+    }
 
     static func prfSHA256(key: Data, data: Data) -> Data {
-        let symKey = SymmetricKey(data: key)
-        let mac = HMAC<SHA256>.authenticationCode(for: data, using: symKey)
-        return Data(mac)
+        prf(alg: 5, key: key, data: data)
+    }
+
+    static func computeICV(alg: UInt16, key: Data, data: Data) -> Data {
+        let full = prf(alg: alg, key: key, data: data)
+        return full.prefix(alg == 2 ? 12 : 16)
     }
 
     static func hmacSHA256_128(key: Data, data: Data) -> Data {
-        prfSHA256(key: key, data: data).prefix(16)
+        computeICV(alg: 12, key: key, data: data)
     }
 
     /// RFC 7296 §2.13 prf+ expansion
-    static func prfPlus(key: Data, seed: Data, length: Int) -> Data {
+    static func prfPlus(alg: UInt16, key: Data, seed: Data, length: Int) -> Data {
         var result = Data()
         var prev = Data()
         var counter: UInt8 = 1
@@ -117,7 +146,7 @@ struct IKEv2Keys {
             input.append(prev)
             input.append(seed)
             input.append(counter)
-            prev = prfSHA256(key: key, data: input)
+            prev = prf(alg: alg, key: key, data: input)
             result.append(prev)
             counter &+= 1
         }
@@ -125,35 +154,45 @@ struct IKEv2Keys {
     }
 
     static func derive(
+        suite: NegotiatedSuite,
         sharedSecret: Data,
         nonceI: Data,
         nonceR: Data,
         spiI: Data,
         spiR: Data
     ) -> IKEv2Keys {
-        let skeySeed = prfSHA256(key: nonceI + nonceR, data: sharedSecret)
+        let skeySeed = prf(alg: suite.prfAlg, key: nonceI + nonceR, data: sharedSecret)
         let seed = nonceI + nonceR + spiI + spiR
-        let keymat = prfPlus(key: skeySeed, seed: seed, length: 32 * 7)
+        let totalLen = suite.prfKeyBytes + suite.integKeyBytes * 2 + suite.encrKeyBytes * 2 + suite.prfKeyBytes * 2
+        let keymat = prfPlus(alg: suite.prfAlg, key: skeySeed, seed: seed, length: totalLen)
+        var off = 0
+        func take(_ n: Int) -> Data {
+            let slice = keymat.subdata(in: off..<(off + n))
+            off += n
+            return slice
+        }
         return IKEv2Keys(
-            skD: keymat.subdata(in: 0..<32),
-            skAi: keymat.subdata(in: 32..<64),
-            skAr: keymat.subdata(in: 64..<96),
-            skEi: keymat.subdata(in: 96..<128),
-            skEr: keymat.subdata(in: 128..<160),
-            skPi: keymat.subdata(in: 160..<192),
-            skPr: keymat.subdata(in: 192..<224)
+            suite: suite,
+            skD: take(suite.prfKeyBytes),
+            skAi: take(suite.integKeyBytes),
+            skAr: take(suite.integKeyBytes),
+            skEi: take(suite.encrKeyBytes),
+            skEr: take(suite.encrKeyBytes),
+            skPi: take(suite.prfKeyBytes),
+            skPr: take(suite.prfKeyBytes)
         )
     }
 
-    /// RFC 7296 §2.17 Child SA KEYMAT (initiator-to-responder encr/integ, responder-to-initiator encr/integ)
-    func deriveChildSAKeys(nonceI: Data, nonceR: Data) -> (encI: Data, intI: Data, encR: Data, intR: Data) {
-        let keymat = Self.prfPlus(key: skD, seed: nonceI + nonceR, length: 32 * 4)
-        return (
-            encI: keymat.subdata(in: 0..<32),
-            intI: keymat.subdata(in: 32..<64),
-            encR: keymat.subdata(in: 64..<96),
-            intR: keymat.subdata(in: 96..<128)
-        )
+    /// RFC 7296 §2.17 Child SA KEYMAT
+    func deriveChildSAKeys(nonceI: Data, nonceR: Data, espEncBytes: Int = 32, espIntBytes: Int = 32) -> (encI: Data, intI: Data, encR: Data, intR: Data) {
+        let keymat = Self.prfPlus(alg: suite.prfAlg, key: skD, seed: nonceI + nonceR, length: (espEncBytes + espIntBytes) * 2)
+        var off = 0
+        func take(_ n: Int) -> Data {
+            let s = keymat.subdata(in: off..<(off + n))
+            off += n
+            return s
+        }
+        return (take(espEncBytes), take(espIntBytes), take(espEncBytes), take(espIntBytes))
     }
 }
 

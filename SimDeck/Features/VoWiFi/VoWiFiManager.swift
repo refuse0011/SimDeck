@@ -81,6 +81,10 @@ final class VoWiFiManager: ObservableObject {
             return
         }
 
+        if primaryIP.hasPrefix("198.18.") || primaryIP.hasPrefix("198.19.") {
+            log("⚠️ 检测到 Fake-IP (\(primaryIP))，当前系统可能开启了代理/VPN，建议将 *.pub.3gppnetwork.org 设为直连或关闭 Fake-IP 后重试如遇异常。")
+        }
+
         // Stages 2-4: Real IKEv2 (ECP-256) + USIM EAP-AKA (00 88 00 81) + ESP Tunnel
         activeStage = .ike
         statusSummary = "正在建立 IKEv2 + EAP-AKA 鉴权隧道…"

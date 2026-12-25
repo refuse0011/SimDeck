@@ -86,7 +86,7 @@ final class IKEv2Session {
 
         let saInitPacket = buildSAInitRequest(publicKeyXY: pubRaw)
         initRequestBytes = saInitPacket
-        log("→ 发送 IKE_SA_INIT (ECP-256 / AES-256-CBC / SHA-256) 至 \(serverIP):\(port)")
+        log("→ 发送 IKE_SA_INIT (ECP-256 + AES-256/128-CBC + SHA256/SHA1) 至 \(serverIP):\(port)")
 
         let saInitResp = try await exchange(conn: conn, packet: wrapNATT(saInitPacket), label: "IKE_SA_INIT")
         initResponseBytes = saInitResp
@@ -125,7 +125,14 @@ final class IKEv2Session {
         let sharedSecret = try privKey.sharedSecretFromKeyAgreement(with: peerPub)
         let sharedBytes = sharedSecret.withUnsafeBytes { Data($0) }
 
+        guard let saPayload = payloads.first(where: { $0.type == 33 }) else {
+            throw IKEv2SessionError.invalidResponse("缺少 SA 载荷")
+        }
+        let chosenSuite = parseChosenSASuite(from: saPayload.body)
+        log("   协商套件: \(chosenSuite.summary)")
+
         let derived = IKEv2Keys.derive(
+            suite: chosenSuite,
             sharedSecret: sharedBytes,
             nonceI: nonceI,
             nonceR: nonceR,
@@ -321,8 +328,9 @@ final class IKEv2Session {
 
         let iv = randomBytes(16)
         let cipher = try AESCBCHelper.encrypt(data: plaintext, key: keys.skEi, iv: iv)
+        let icvLen = keys.suite.icvBytes
 
-        let skPayloadLen = 4 + iv.count + cipher.count + 16
+        let skPayloadLen = 4 + iv.count + cipher.count + icvLen
         let totalLen = 28 + skPayloadLen
 
         var msg = Data()
@@ -347,7 +355,7 @@ final class IKEv2Session {
         ])
         msg.append(iv)
         msg.append(cipher)
-        let icv = IKEv2Keys.hmacSHA256_128(key: keys.skAi, data: msg)
+        let icv = IKEv2Keys.computeICV(alg: keys.suite.integAlg, key: keys.skAi, data: msg)
         msg.append(icv)
 
         log("→ 发送 \(label) (mid=\(messageID), \(msg.count)B)")
@@ -356,7 +364,8 @@ final class IKEv2Session {
     }
 
     private func decryptSKResponse(_ packet: Data, keys: IKEv2Keys) throws -> [(type: UInt8, body: Data)] {
-        guard packet.count >= 28 + 4 + 16 + 16 + 16 else {
+        let icvLen = keys.suite.icvBytes
+        guard packet.count >= 28 + 4 + 16 + 16 + icvLen else {
             throw IKEv2SessionError.invalidResponse("SK 响应过短 (\(packet.count)B)")
         }
         guard packet[16] == 46 else {
@@ -368,9 +377,9 @@ final class IKEv2Session {
             throw IKEv2SessionError.invalidResponse("收到非加密载荷 next=\(packet[16])")
         }
 
-        let authPart = packet.prefix(packet.count - 16)
-        let icv = packet.suffix(16)
-        let expected = IKEv2Keys.hmacSHA256_128(key: keys.skAr, data: authPart)
+        let authPart = packet.prefix(packet.count - icvLen)
+        let icv = packet.suffix(icvLen)
+        let expected = IKEv2Keys.computeICV(alg: keys.suite.integAlg, key: keys.skAr, data: authPart)
         guard icv == expected else {
             throw IKEv2CryptoError.icvMismatch
         }
@@ -393,15 +402,15 @@ final class IKEv2Session {
     // MARK: - Packet builders
 
     private func buildSAInitRequest(publicKeyXY: Data) -> Data {
+        // Broad 3GPP-compatible proposal: AES-256/128-CBC + PRF-SHA256/SHA1 + INTEG-SHA256/SHA1 + DH Group 19 (ECP-256)
         let transforms: [[UInt8]] = [
-            // ENCR AES-CBC-256
-            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00],
-            // PRF HMAC-SHA256
-            [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x05],
-            // INTEG HMAC-SHA256-128
-            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0C],
-            // DH Group 19 (ECP-256)
-            [0x00, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x13]
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00], // ENCR AES-CBC-256
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x00, 0x80], // ENCR AES-CBC-128
+            [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x05],                         // PRF HMAC-SHA2-256
+            [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x02],                         // PRF HMAC-SHA1
+            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0C],                         // INTEG HMAC-SHA2-256-128
+            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x02],                         // INTEG HMAC-SHA1-96
+            [0x00, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x13]                          // DH Group 19 (ECP-256)
         ]
         var prop = Data()
         let propLen = 8 + transforms.reduce(0) { $0 + $1.count }
@@ -449,14 +458,42 @@ final class IKEv2Session {
         return data
     }
 
+    private func parseChosenSASuite(from saBody: Data) -> NegotiatedSuite {
+        var suite = NegotiatedSuite()
+        guard saBody.count >= 8 else { return suite }
+        let numTransforms = Int(saBody[7])
+        var offset = 8 + Int(saBody[6]) // skip header + SPI
+        for _ in 0..<numTransforms {
+            guard offset + 8 <= saBody.count else { break }
+            let tLen = Int(readUInt16(saBody, at: offset + 2))
+            guard tLen >= 8, offset + tLen <= saBody.count else { break }
+            let tType = saBody[offset + 4]
+            let tId = readUInt16(saBody, at: offset + 6)
+            switch tType {
+            case 1: // ENCR
+                if tLen >= 12 && saBody[offset + 8] == 0x80 && saBody[offset + 9] == 0x0E {
+                    let bits = Int(readUInt16(saBody, at: offset + 10))
+                    suite.encrKeyBytes = (bits == 128) ? 16 : 32
+                }
+            case 2: // PRF
+                suite.prfAlg = tId
+            case 3: // INTEG
+                suite.integAlg = tId
+            default:
+                break
+            }
+            offset += tLen
+        }
+        return suite
+    }
+
     private func buildESPSAProposal() -> Data {
         let transforms: [[UInt8]] = [
-            // ENCR AES-CBC-256
-            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00],
-            // INTEG HMAC-SHA256-128
-            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0C],
-            // ESN = No ESN (last)
-            [0x00, 0x00, 0x00, 0x08, 0x05, 0x00, 0x00, 0x00]
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00], // AES-CBC-256
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x00, 0x80], // AES-CBC-128
+            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0C],                         // HMAC-SHA256-128
+            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x02],                         // HMAC-SHA1-96
+            [0x00, 0x00, 0x00, 0x08, 0x05, 0x00, 0x00, 0x00]                          // No ESN
         ]
         var prop = Data()
         let propLen = 8 + 4 + transforms.reduce(0) { $0 + $1.count }
@@ -519,13 +556,14 @@ final class IKEv2Session {
     }
 
     private func computeEAPAuthPayload(msk: Data, skPi: Data, idiBody: Data) -> Data {
+        let prfAlg = keys?.suite.prfAlg ?? 5
         var signedOctets = initRequestBytes
         signedOctets.append(nonceR)
-        signedOctets.append(IKEv2Keys.prfSHA256(key: skPi, data: idiBody))
+        signedOctets.append(IKEv2Keys.prf(alg: prfAlg, key: skPi, data: idiBody))
 
         let keyPad = Data("Key Pad for IKEv2".utf8)
-        let authKey = IKEv2Keys.prfSHA256(key: msk.prefix(32), data: keyPad)
-        let mac = IKEv2Keys.prfSHA256(key: authKey, data: signedOctets)
+        let authKey = IKEv2Keys.prf(alg: prfAlg, key: msk.prefix(32), data: keyPad)
+        let mac = IKEv2Keys.prf(alg: prfAlg, key: authKey, data: signedOctets)
         return Data([0x02, 0x00, 0x00, 0x00]) + mac // AUTH_METHOD = 2 (Shared Key MIC)
     }
 
