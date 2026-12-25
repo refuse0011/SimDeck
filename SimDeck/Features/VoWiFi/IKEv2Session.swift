@@ -34,6 +34,7 @@ final class IKEv2Session {
     private let port: UInt16
     private let identity: USIMIdentity
     private let customIMEI: String
+    private let apn: String
     private let log: LogHandler
     private let usimAuth: USIMAuthProvider
 
@@ -64,6 +65,7 @@ final class IKEv2Session {
         port: UInt16 = 4500,
         identity: USIMIdentity,
         customIMEI: String = "",
+        apn: String = "ims",
         usimAuth: @escaping USIMAuthProvider,
         log: @escaping LogHandler
     ) {
@@ -71,6 +73,8 @@ final class IKEv2Session {
         self.port = port
         self.identity = identity
         self.customIMEI = customIMEI.filter(\.isNumber)
+        let cleanAPN = apn.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.apn = cleanAPN.isEmpty ? "ims" : cleanAPN
         self.usimAuth = usimAuth
         self.log = log
     }
@@ -219,7 +223,7 @@ final class IKEv2Session {
         // 2. IKE_AUTH #1 (IDi + IDr + CP + SAi2 + TSi + TSr)
         let nai = identity.eapAKANAI
         lastIDiBody = Data([0x03, 0x00, 0x00, 0x00]) + Data(nai.utf8) // ID_RFC822_ADDR
-        let idrBody = Data([0x02, 0x00, 0x00, 0x00]) + Data("ims".utf8) // ID_FQDN = "ims"
+        let idrBody = Data([0x02, 0x00, 0x00, 0x00]) + Data(apn.utf8) // ID_FQDN = APN (default "ims")
 
         var auth1Inner: [(UInt8, Data)] = [
             (35, lastIDiBody),              // IDi
@@ -771,9 +775,12 @@ final class IKEv2Session {
 
     private func buildCFGRequest() -> Data {
         var data = Data([0x01, 0x00, 0x00, 0x00]) // CFG_REQUEST
-        data.append(contentsOf: [0x00, 0x01, 0x00, 0x00]) // INTERNAL_IP4_ADDRESS
-        data.append(contentsOf: [0x00, 0x03, 0x00, 0x00]) // INTERNAL_IP4_DNS
-        data.append(contentsOf: [0x40, 0x00, 0x00, 0x00]) // P_CSCF_IP4_ADDRESS (16384)
+        data.append(contentsOf: [0x00, 0x01, 0x00, 0x00]) // INTERNAL_IP4_ADDRESS (1)
+        data.append(contentsOf: [0x00, 0x03, 0x00, 0x00]) // INTERNAL_IP4_DNS (3)
+        data.append(contentsOf: [0x00, 0x14, 0x00, 0x00]) // P_CSCF_IP4_ADDRESS (20)
+        data.append(contentsOf: [0x00, 0x15, 0x00, 0x00]) // P_CSCF_IP6_ADDRESS (21)
+        data.append(contentsOf: [0x40, 0x00, 0x00, 0x00]) // 3GPP P_CSCF_IP4_ADDRESS (16384)
+        data.append(contentsOf: [0x40, 0x02, 0x00, 0x00]) // 3GPP P_CSCF_IP6_ADDRESS (16386)
         return data
     }
 
@@ -1049,6 +1056,7 @@ final class IKEv2Session {
         case 24: return "AUTHENTICATION_FAILED (24)"
         case 35: return "NO_ADDITIONAL_SAS (35)"
         case 43: return "TEMPORARY_FAILURE (43)"
+        case 8192: return "3GPP PDN_CONNECTION_REJECTION (8192) — 核心网拒绝该 APN/PDN 连接（请检查套餐、IP 归属地或 APN）"
         case 9000..<9100: return "3GPP 错误 Notify(\(code))"
         case 10500: return "3GPP NETWORK_FAILURE (10500) — ePDG/AAA 后端拒绝或身份格式异常"
         default:
