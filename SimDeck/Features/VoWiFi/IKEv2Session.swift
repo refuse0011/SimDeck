@@ -52,6 +52,12 @@ final class IKEv2Session {
     private var lastIDiBody = Data()
     private var lastMSK = Data()
 
+    // Single continuous ESP receive pump so timed-out calls never leave zombie receiveMessage callbacks
+    private let espLock = NSLock()
+    private var espPumpStarted = false
+    private var espBuffer: [Data] = []
+    private var espWaiter: ((Data) -> Void)?
+
     init(
         serverIP: String,
         port: UInt16 = 4500,
@@ -394,11 +400,52 @@ final class IKEv2Session {
         }
     }
 
+    private func ensureESPPump(conn: NWConnection) {
+        espLock.lock()
+        let already = espPumpStarted
+        espPumpStarted = true
+        espLock.unlock()
+        guard !already else { return }
+
+        @Sendable func pumpNext() {
+            conn.receiveMessage { [weak self] data, _, _, recvErr in
+                guard let self else { return }
+                if let recvErr {
+                    self.log("   [ESP RX err] \(recvErr.localizedDescription)")
+                    return
+                }
+                guard let data else {
+                    pumpNext()
+                    return
+                }
+                // Skip IKE keepalive / non-ESP packets (4-byte zero marker or 1-byte 0xFF)
+                if data.count <= 1 || (data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0])) {
+                    pumpNext()
+                    return
+                }
+                self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
+                self.espLock.lock()
+                if let waiter = self.espWaiter {
+                    self.espWaiter = nil
+                    self.espLock.unlock()
+                    waiter(data)
+                } else {
+                    self.espBuffer.append(data)
+                    self.espLock.unlock()
+                }
+                pumpNext()
+            }
+        }
+        pumpNext()
+    }
+
     func receiveESPPacket(tunnel: UserspaceESPTunnel, label: String, timeout: Double = 6.0) async throws -> Data {
         guard let conn = self.connection else {
             throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
         }
-        let espIn = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+        ensureESPPump(conn: conn)
+
+        let espIn: Data = try await withCheckedThrowingContinuation { cont in
             let lock = NSLock()
             var done = false
             @Sendable func finish(_ res: Result<Data, Error>) {
@@ -407,25 +454,25 @@ final class IKEv2Session {
                 done = true
                 cont.resume(with: res)
             }
+
+            self.espLock.lock()
+            if !self.espBuffer.isEmpty {
+                let pkt = self.espBuffer.removeFirst()
+                self.espLock.unlock()
+                finish(.success(pkt))
+                return
+            }
+            self.espWaiter = { pkt in
+                finish(.success(pkt))
+            }
+            self.espLock.unlock()
+
             queue.asyncAfter(deadline: .now() + timeout) {
+                self.espLock.lock()
+                self.espWaiter = nil
+                self.espLock.unlock()
                 finish(.failure(IKEv2SessionError.timeout("\(label) (无回包)")))
             }
-            @Sendable func readNext() {
-                conn.receiveMessage { data, _, _, recvErr in
-                    if let recvErr { finish(.failure(recvErr)); return }
-                    guard let data else {
-                        finish(.failure(IKEv2SessionError.invalidResponse("收到空 ESP 响应")))
-                        return
-                    }
-                    if data.count <= 1 || (data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0])) {
-                        readNext()
-                        return
-                    }
-                    self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
-                    finish(.success(data))
-                }
-            }
-            readNext()
         }
         let decapped = try tunnel.decapsulate(espPacket: espIn)
         log("   [ESP OK] decap=\(decapped.payload.count)B nextHdr=\(decapped.nextHeader)")
