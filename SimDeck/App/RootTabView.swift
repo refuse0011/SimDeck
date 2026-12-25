@@ -10,7 +10,7 @@ struct RootTabView: View {
                     Label("卡片", systemImage: "simcard.2")
                 }
 
-            ReaderView(bleReader: container.bleReader)
+            ReaderView(bleReader: container.bleReader, usbReader: container.usbReader)
                 .tabItem {
                     Label("读卡器", systemImage: "wave.3.right")
                 }

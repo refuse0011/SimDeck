@@ -7,6 +7,7 @@ final class AppContainer: ObservableObject {
     let keychain: KeychainStore
     let reminderScheduler: ReminderScheduler
     let bleReader: BLEReaderManager
+    let usbReader: USBSmartCardReaderManager
     let gatewayClient: GatewayClient
     let bonjourBrowser: BonjourServiceBrowser
     let voWiFiEngine: any VoWiFiEngineProtocol
@@ -16,6 +17,7 @@ final class AppContainer: ObservableObject {
         self.keychain = KeychainStore(service: "com.example.simdeck")
         self.reminderScheduler = ReminderScheduler()
         self.bleReader = BLEReaderManager()
+        self.usbReader = USBSmartCardReaderManager()
         self.gatewayClient = GatewayClient(keychain: keychain)
         self.bonjourBrowser = BonjourServiceBrowser()
         self.voWiFiEngine = StubVoWiFiEngine()

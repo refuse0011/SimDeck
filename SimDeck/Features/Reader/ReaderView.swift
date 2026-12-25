@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ReaderView: View {
     @ObservedObject var bleReader: BLEReaderManager
+    @ObservedObject var usbReader: USBSmartCardReaderManager
     @State private var showingScanner = false
     @State private var lastScannedRaw: String = ""
     @State private var parsedLPA: LPAActivationCode?
@@ -9,6 +10,44 @@ struct ReaderView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("USB 智能卡读卡器 (CCID)") {
+                    LabeledContent("权限状态", value: usbReader.isSupportedBySigning ? "已启用" : "未授权")
+                    Text(usbReader.statusMessage)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+
+                    Button {
+                        usbReader.refresh()
+                    } label: {
+                        Label("刷新 USB 读卡器", systemImage: "arrow.clockwise")
+                    }
+
+                    ForEach(usbReader.slots) { slot in
+                        HStack {
+                            Text(slot.name)
+                                .font(.subheadline.weight(.medium))
+                            Spacer()
+                            Button("读取卡片") {
+                                usbReader.readCard(slotName: slot.name)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                    }
+
+                    if let atr = usbReader.atrHex, !atr.isEmpty {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("ATR").font(.caption).foregroundStyle(.secondary)
+                            Text(atr).font(.caption2.monospaced()).textSelection(.enabled)
+                        }
+                    }
+
+                    if let iccid = usbReader.iccid, !iccid.isEmpty {
+                        LabeledContent("ICCID", value: iccid)
+                            .textSelection(.enabled)
+                    }
+                }
+
                 Section("蓝牙状态") {
                     LabeledContent("系统蓝牙", value: bleReader.stateDescription)
                     LabeledContent("当前状态", value: bleReader.statusMessage)
@@ -76,6 +115,7 @@ struct ReaderView: View {
             }
             .navigationTitle("读卡器")
             .onAppear {
+                usbReader.startMonitoring()
                 bleReader.ensureInitialized()
             }
             .sheet(isPresented: $showingScanner) {
