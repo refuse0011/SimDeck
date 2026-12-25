@@ -6,18 +6,59 @@ struct SmartCardSlotItem: Identifiable, Hashable {
     let name: String
 }
 
+enum EUICCError: LocalizedError {
+    case noEntitlement
+    case slotUnavailable
+    case noCardInserted
+    case sessionFailed(String)
+    case apduError(UInt16)
+    case selectISDRFailed(UInt16)
+    case es10Error(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noEntitlement:
+            return "未检测到 smartcard 权限（签名证书需包含 com.apple.security.smartcard）"
+        case .slotUnavailable:
+            return "无法打开 USB 读卡器卡槽"
+        case .noCardInserted:
+            return "卡槽已识别，但未检测到 SIM / eSIM 芯片（请检查插卡方向）"
+        case .sessionFailed(let msg):
+            return "建立智能卡会话失败：\(msg)"
+        case .apduError(let sw):
+            return String(format: "APDU 返回异常状态字：0x%04X", sw)
+        case .selectISDRFailed(let sw):
+            return String(format: "未找到 eUICC ISD-R 应用（SW=0x%04X），可能为普通实体 SIM 卡", sw)
+        case .es10Error(let msg):
+            return "eUICC 操作失败：\(msg)"
+        }
+    }
+}
+
 @MainActor
 final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var isSupportedBySigning = false
     @Published private(set) var slots: [SmartCardSlotItem] = []
     @Published private(set) var connectedSlotName: String?
+    @Published private(set) var isBusy = false
+    @Published private(set) var euiccInfo = EUICCInfo()
+    @Published private(set) var profiles: [EUICCProfile] = []
     @Published private(set) var atrHex: String?
-    @Published private(set) var iccid: String?
-    @Published private(set) var statusMessage: String = "点击刷新检测 USB 读卡器"
+    @Published private(set) var fallbackICCID: String?
+    @Published private(set) var statusMessage: String = "请插入 USB 读卡器"
+    @Published private(set) var lastError: String?
+
+    private static let isdrAID = Data([
+        0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF,
+        0xFF, 0xFF, 0xFF, 0x89, 0x00, 0x00, 0x01, 0x00
+    ])
+    private static let usimAID = Data([
+        0xA0, 0x00, 0x00, 0x00, 0x87, 0x10, 0x02
+    ])
 
     private var slotManager: TKSmartCardSlotManager?
     private var slotObservation: NSKeyValueObservation?
-    private var activeCard: TKSmartCard?
+    private var didAutoReadSlot: String?
 
     func startMonitoring() {
         guard let manager = TKSmartCardSlotManager.default else {
@@ -42,118 +83,426 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     func refresh() {
+        lastError = nil
+        didAutoReadSlot = nil
         startMonitoring()
-        if let manager = slotManager {
-            updateSlots(from: manager.slotNames)
+        if let slot = slots.first {
+            Task { await readCard(slotName: slot.name) }
         }
+    }
+
+    func disconnect() {
+        connectedSlotName = nil
+        euiccInfo = EUICCInfo()
+        profiles = []
+        atrHex = nil
+        fallbackICCID = nil
+        lastError = nil
+        statusMessage = slots.isEmpty ? "未检测到 USB 读卡器" : "已断开连接"
     }
 
     private func updateSlots(from names: [String]) {
         slots = names.sorted().map { SmartCardSlotItem(name: $0) }
         if slots.isEmpty {
+            connectedSlotName = nil
+            euiccInfo = EUICCInfo()
+            profiles = []
+            atrHex = nil
+            fallbackICCID = nil
+            didAutoReadSlot = nil
             statusMessage = "未检测到 USB 读卡器，请确认已通过拓展坞/转接头连接。"
         } else {
             statusMessage = "检测到 \(slots.count) 个 USB 读卡器卡槽"
+            if connectedSlotName == nil, !isBusy, let first = slots.first, didAutoReadSlot != first.name {
+                didAutoReadSlot = first.name
+                Task { await readCard(slotName: first.name) }
+            }
         }
     }
 
-    func readCard(slotName: String) {
-        guard let manager = slotManager ?? TKSmartCardSlotManager.default else {
-            isSupportedBySigning = false
-            statusMessage = "未检测到 smartcard 权限（签名证书需包含 com.apple.security.smartcard）"
-            return
-        }
+    // MARK: - High-level eUICC actions
 
-        statusMessage = "正在连接卡槽 \(slotName)…"
-        atrHex = nil
-        iccid = nil
-        connectedSlotName = nil
+    func readCard(slotName: String) async {
+        guard !isBusy else { return }
+        isBusy = true
+        lastError = nil
+        statusMessage = "正在读取 eUICC 信息与 Profile 列表…"
+        defer { isBusy = false }
 
-        manager.getSlot(withName: slotName) { [weak self] slot in
-            guard let slot else {
-                Task { @MainActor in
-                    self?.statusMessage = "无法打开卡槽：\(slotName)"
+        do {
+            let result = try await withCardSession(slotName: slotName) { card, atr in
+                var info = EUICCInfo()
+                var fallbackICCID: String? = nil
+
+                // 1. Optional: read active PLMN from USIM EF_IMSI
+                if let plmn = try? await Self.readActivePLMN(card: card) {
+                    info.activePLMN = plmn
                 }
-                return
-            }
 
-            let atrString = slot.atr.map { Self.hexString($0.bytes) }
-            guard let card = slot.makeSmartCard() else {
-                Task { @MainActor in
-                    self?.atrHex = atrString
-                    self?.statusMessage = "卡槽已识别，但未检测到 SIM / eSIM 芯片（请检查插卡方向）"
+                // 2. Optional: fallback EF_ICCID
+                fallbackICCID = try? await Self.readEFICCID(card: card)
+
+                // 3. Select ISD-R for SGP.22 ES10 operations
+                let selectResp = try await Self.transmit(
+                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil
+                )
+                guard selectResp.sw == 0x9000 else {
+                    throw EUICCError.selectISDRFailed(selectResp.sw)
                 }
-                return
-            }
 
-            card.beginSession { success, error in
-                guard success else {
-                    Task { @MainActor in
-                        self?.atrHex = atrString
-                        self?.statusMessage = "建立智能卡会话失败：\(error?.localizedDescription ?? "未知错误")"
+                // 4. GetEuiccData (EID: BF3E 03 5C 01 5A)
+                let eidCmd = BERTLV.encode(tag: 0xBF3E, value: BERTLV.encode(tag: 0x5C, value: Data([0x5A])))
+                if let eidResp = try? await Self.sendES10(card: card, payload: eidCmd) {
+                    let nodes = BERTLV.parse(eidResp)
+                    if let eidData = nodes.first(where: { $0.tag == 0xBF3E })?.deepFirst(tag: 0x5A)?.value {
+                        info.eid = EUICCHelper.decodeHex(eidData)
                     }
-                    return
                 }
 
-                // Read EF_ICCID (3F00 -> 2FE2) via standard ISO 7816-4 APDUs
-                self?.readICCID(from: card) { resultICCID in
-                    card.endSession()
-                    Task { @MainActor in
-                        self?.activeCard = nil
-                        self?.connectedSlotName = slotName
-                        self?.atrHex = atrString
-                        if let resultICCID {
-                            self?.iccid = resultICCID
-                            self?.statusMessage = "已读取卡片信息（ICCID）"
-                        } else {
-                            self?.statusMessage = "已连接卡片，但未能读取 EF_ICCID（可能为非标准卡状态）"
+                // 5. GetEUICCInfo2 (BF22 00) -> extCardResource (tag 82)
+                let info2Cmd = BERTLV.encode(tag: 0xBF22, value: Data())
+                if let info2Resp = try? await Self.sendES10(card: card, payload: info2Cmd) {
+                    let nodes = BERTLV.parse(info2Resp)
+                    if let extBytes = nodes.first(where: { $0.tag == 0xBF22 })?.first(tag: 0x82)?.value {
+                        let extNodes = BERTLV.parse(extBytes)
+                        if let freeNV = extNodes.first(where: { $0.tag == 0x82 })?.value {
+                            info.freeNonVolatileBytes = BERTLV.parseUnsignedInt(freeNV)
+                        }
+                        if let freeV = extNodes.first(where: { $0.tag == 0x83 })?.value {
+                            info.freeVolatileBytes = BERTLV.parseUnsignedInt(freeV)
                         }
                     }
                 }
+
+                // 6. GetProfilesInfo (BF2D 00)
+                let listCmd = BERTLV.encode(tag: 0xBF2D, value: Data())
+                let listResp = try await Self.sendES10(card: card, payload: listCmd)
+                let parsedProfiles = Self.parseProfilesInfo(listResp)
+
+                return (atr, info, parsedProfiles, fallbackICCID)
             }
-            Task { @MainActor in
-                self?.activeCard = card
+
+            self.connectedSlotName = slotName
+            self.atrHex = result.0
+            self.euiccInfo = result.1
+            self.profiles = result.2
+            self.fallbackICCID = result.3
+            self.statusMessage = "已读卡 · \(result.2.count) 个 Profile"
+        } catch {
+            self.lastError = error.localizedDescription
+            self.statusMessage = error.localizedDescription
+        }
+    }
+
+    func setProfileEnabled(_ profile: EUICCProfile, enabled: Bool) async {
+        guard let slotName = connectedSlotName, !isBusy else { return }
+        isBusy = true
+        lastError = nil
+        statusMessage = enabled ? "正在启用 \(profile.displayTitle)…" : "正在禁用 \(profile.displayTitle)…"
+
+        do {
+            try await withCardSession(slotName: slotName) { card, _ in
+                let selectResp = try await Self.transmit(
+                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil
+                )
+                guard selectResp.sw == 0x9000 else {
+                    throw EUICCError.selectISDRFailed(selectResp.sw)
+                }
+
+                let commandTag: UInt32 = enabled ? 0xBF31 : 0xBF32
+                let profileIdentifier = BERTLV.encode(
+                    tag: 0xA0,
+                    value: BERTLV.encode(tag: 0x5A, value: profile.iccidBytes)
+                )
+                let refreshFlag = BERTLV.encode(tag: 0x81, value: Data([0x01]))
+                let cmd = BERTLV.encode(tag: commandTag, children: [profileIdentifier, refreshFlag])
+
+                let resp = try await Self.sendES10(card: card, payload: cmd)
+                let nodes = BERTLV.parse(resp)
+                let resultCode = nodes.first(where: { $0.tag == commandTag })?.first(tag: 0x80)?.value.first
+                if let code = resultCode, code != 0 {
+                    throw EUICCError.es10Error("状态码 \(code)")
+                }
+            }
+            isBusy = false
+            await readCard(slotName: slotName)
+        } catch {
+            isBusy = false
+            lastError = error.localizedDescription
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func deleteProfile(_ profile: EUICCProfile) async {
+        guard let slotName = connectedSlotName, !isBusy else { return }
+        isBusy = true
+        lastError = nil
+        statusMessage = "正在删除 \(profile.displayTitle)…"
+
+        do {
+            try await withCardSession(slotName: slotName) { card, _ in
+                let selectResp = try await Self.transmit(
+                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil
+                )
+                guard selectResp.sw == 0x9000 else {
+                    throw EUICCError.selectISDRFailed(selectResp.sw)
+                }
+
+                let cmd = BERTLV.encode(tag: 0xBF33, value: BERTLV.encode(tag: 0x5A, value: profile.iccidBytes))
+                let resp = try await Self.sendES10(card: card, payload: cmd)
+                let nodes = BERTLV.parse(resp)
+                let resultCode = nodes.first(where: { $0.tag == 0xBF33 })?.first(tag: 0x80)?.value.first
+                if let code = resultCode, code != 0 {
+                    throw EUICCError.es10Error("删除失败，状态码 \(code)")
+                }
+            }
+            isBusy = false
+            await readCard(slotName: slotName)
+        } catch {
+            isBusy = false
+            lastError = error.localizedDescription
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    func setNickname(_ nickname: String, for profile: EUICCProfile) async {
+        guard let slotName = connectedSlotName, !isBusy else { return }
+        isBusy = true
+        lastError = nil
+        statusMessage = "正在修改昵称…"
+
+        do {
+            try await withCardSession(slotName: slotName) { card, _ in
+                let selectResp = try await Self.transmit(
+                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil
+                )
+                guard selectResp.sw == 0x9000 else {
+                    throw EUICCError.selectISDRFailed(selectResp.sw)
+                }
+
+                let nickData = Data(nickname.utf8.prefix(64))
+                let cmd = BERTLV.encode(
+                    tag: 0xBF29,
+                    children: [
+                        BERTLV.encode(tag: 0x5A, value: profile.iccidBytes),
+                        BERTLV.encode(tag: 0x90, value: nickData)
+                    ]
+                )
+                let resp = try await Self.sendES10(card: card, payload: cmd)
+                let nodes = BERTLV.parse(resp)
+                let resultCode = nodes.first(where: { $0.tag == 0xBF29 })?.first(tag: 0x80)?.value.first
+                if let code = resultCode, code != 0 {
+                    throw EUICCError.es10Error("修改昵称失败，状态码 \(code)")
+                }
+            }
+            isBusy = false
+            await readCard(slotName: slotName)
+        } catch {
+            isBusy = false
+            lastError = error.localizedDescription
+            statusMessage = error.localizedDescription
+        }
+    }
+
+    // MARK: - Session & APDU helpers
+
+    private func withCardSession<T>(
+        slotName: String,
+        operation: @escaping (TKSmartCard, String?) async throws -> T
+    ) async throws -> T {
+        guard let manager = slotManager ?? TKSmartCardSlotManager.default else {
+            throw EUICCError.noEntitlement
+        }
+
+        let slot: TKSmartCardSlot = try await withCheckedThrowingContinuation { cont in
+            manager.getSlot(withName: slotName) { s in
+                if let s {
+                    cont.resume(returning: s)
+                } else {
+                    cont.resume(throwing: EUICCError.slotUnavailable)
+                }
+            }
+        }
+
+        let atr = slot.atr.map { $0.bytes.map { String(format: "%02X", $0) }.joined(separator: " ") }
+        guard let card = slot.makeSmartCard() else {
+            throw EUICCError.noCardInserted
+        }
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            card.beginSession { ok, err in
+                if ok {
+                    cont.resume()
+                } else {
+                    cont.resume(throwing: EUICCError.sessionFailed(err?.localizedDescription ?? "未知错误"))
+                }
+            }
+        }
+
+        defer { card.endSession() }
+        return try await operation(card, atr)
+    }
+
+    private struct RawAPDUResponse {
+        let data: Data
+        let sw: UInt16
+    }
+
+    private static func transmit(
+        card: TKSmartCard,
+        cla: UInt8,
+        ins: UInt8,
+        p1: UInt8,
+        p2: UInt8,
+        data: Data?,
+        le: Int?
+    ) async throws -> RawAPDUResponse {
+        card.cla = cla
+        let first = try await sendSingle(card: card, ins: ins, p1: p1, p2: p2, data: data, le: le)
+        var sw = first.sw
+        var fullData = first.data
+
+        // 6C XX: wrong Le -> retry immediately with exact Le
+        if (sw & 0xFF00) == 0x6C00 {
+            let exactLe = Int(sw & 0x00FF)
+            let retry = try await sendSingle(card: card, ins: ins, p1: p1, p2: p2, data: data, le: exactLe == 0 ? 256 : exactLe)
+            sw = retry.sw
+            fullData = retry.data
+        }
+
+        // 61 XX: more response bytes available via GET RESPONSE (00 C0 00 00 XX)
+        var safety = 0
+        while (sw & 0xFF00) == 0x6100 && safety < 64 {
+            safety += 1
+            let avail = Int(sw & 0x00FF)
+            card.cla = 0x00
+            let next = try await sendSingle(card: card, ins: 0xC0, p1: 0x00, p2: 0x00, data: nil, le: avail == 0 ? 256 : avail)
+            fullData.append(next.data)
+            sw = next.sw
+        }
+
+        return RawAPDUResponse(data: fullData, sw: sw)
+    }
+
+    private static func sendSingle(
+        card: TKSmartCard,
+        ins: UInt8,
+        p1: UInt8,
+        p2: UInt8,
+        data: Data?,
+        le: Int?
+    ) async throws -> RawAPDUResponse {
+        try await withCheckedThrowingContinuation { cont in
+            card.send(ins: ins, p1: p1, p2: p2, data: data, le: le) { respData, sw, err in
+                if let err {
+                    cont.resume(throwing: err)
+                } else {
+                    cont.resume(returning: RawAPDUResponse(data: respData ?? Data(), sw: sw))
+                }
             }
         }
     }
 
-    private func readICCID(from card: TKSmartCard, completion: @escaping (String?) -> Void) {
-        // SELECT MF (3F00)
-        card.send(ins: 0xA4, p1: 0x00, p2: 0x0C, data: Data([0x3F, 0x00]), le: nil) { _, _, err1 in
-            if err1 != nil {
-                completion(nil)
-                return
-            }
-            // SELECT EF_ICCID (2FE2)
-            card.send(ins: 0xA4, p1: 0x00, p2: 0x0C, data: Data([0x2F, 0xE2]), le: nil) { _, _, err2 in
-                if err2 != nil {
-                    completion(nil)
-                    return
+    private static func sendES10(card: TKSmartCard, payload: Data) async throws -> Data {
+        let maxChunk = 200
+        var offset = 0
+        var seq: UInt8 = 0
+        var response = Data()
+
+        repeat {
+            let end = min(offset + maxChunk, payload.count)
+            let chunk = payload.subdata(in: offset..<end)
+            let isLast = end >= payload.count
+            let p1: UInt8 = isLast ? 0x91 : 0x11
+
+            let resp = try await transmit(
+                card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
+            )
+            response.append(resp.data)
+
+            if resp.sw == 0x6310 {
+                // Multi-block response continuation
+                var moreSeq: UInt8 = 0
+                var currentSW = resp.sw
+                while currentSW == 0x6310 && moreSeq < 64 {
+                    moreSeq &+= 1
+                    let contResp = try await transmit(
+                        card: card, cla: 0x80, ins: 0xE2, p1: 0x91, p2: moreSeq, data: Data(), le: nil
+                    )
+                    response.append(contResp.data)
+                    currentSW = contResp.sw
                 }
-                // READ BINARY (10 bytes)
-                card.send(ins: 0xB0, p1: 0x00, p2: 0x00, data: nil, le: 10) { data, sw, err3 in
-                    guard err3 == nil, sw == 0x9000, let data, data.count >= 9 else {
-                        completion(nil)
-                        return
-                    }
-                    completion(Self.decodeICCID(data))
+                if currentSW != 0x9000 {
+                    throw EUICCError.apduError(currentSW)
                 }
+            } else if resp.sw != 0x9000 {
+                throw EUICCError.apduError(resp.sw)
             }
-        }
+
+            offset = end
+            seq &+= 1
+        } while offset < payload.count
+
+        return response
     }
 
-    private static func decodeICCID(_ data: Data) -> String {
+    private static func parseProfilesInfo(_ data: Data) -> [EUICCProfile] {
+        let root = BERTLV.parse(data)
+        guard let bf2d = root.first(where: { $0.tag == 0xBF2D }),
+              let listNode = bf2d.first(tag: 0xA0) else {
+            return []
+        }
+
+        var result: [EUICCProfile] = []
+        for entry in listNode.all(tag: 0xE3) {
+            guard let iccidNode = entry.first(tag: 0x5A) else { continue }
+            let iccidBytes = iccidNode.value
+            let iccid = EUICCHelper.decodeICCID(iccidBytes)
+            let stateByte = entry.first(tag: 0x9F70)?.value.first ?? 0
+            let nickname = entry.first(tag: 0x90).flatMap { String(data: $0.value, encoding: .utf8) } ?? ""
+            let spn = entry.first(tag: 0x91).flatMap { String(data: $0.value, encoding: .utf8) } ?? ""
+            let profileName = entry.first(tag: 0x92).flatMap { String(data: $0.value, encoding: .utf8) } ?? ""
+            let profileClass = entry.first(tag: 0x95)?.value.first
+
+            result.append(EUICCProfile(
+                iccid: iccid,
+                iccidBytes: iccidBytes,
+                isEnabled: stateByte == 0x01,
+                nickname: nickname,
+                serviceProviderName: spn,
+                profileName: profileName,
+                profileClass: profileClass
+            ))
+        }
+        return result
+    }
+
+    private static func readEFICCID(card: TKSmartCard) async throws -> String? {
+        let mf = try await transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x00, p2: 0x0C, data: Data([0x3F, 0x00]), le: nil)
+        guard mf.sw == 0x9000 else { return nil }
+        let ef = try await transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x00, p2: 0x0C, data: Data([0x2F, 0xE2]), le: nil)
+        guard ef.sw == 0x9000 else { return nil }
+        let bin = try await transmit(card: card, cla: 0x00, ins: 0xB0, p1: 0x00, p2: 0x00, data: nil, le: 10)
+        guard bin.sw == 0x9000, bin.data.count >= 9 else { return nil }
+        return EUICCHelper.decodeICCID(bin.data)
+    }
+
+    private static func readActivePLMN(card: TKSmartCard) async throws -> String? {
+        let sel = try await transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.usimAID, le: nil)
+        guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else { return nil }
+        let imsiEF = try await transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x00, p2: 0x0C, data: Data([0x6F, 0x07]), le: nil)
+        guard imsiEF.sw == 0x9000 else { return nil }
+        let bin = try await transmit(card: card, cla: 0x00, ins: 0xB0, p1: 0x00, p2: 0x00, data: nil, le: 9)
+        guard bin.sw == 0x9000, bin.data.count >= 5 else { return nil }
+
+        // First digit is high nibble of byte 1; next digits are swapped nibbles of bytes 2..4
         var digits = ""
-        for byte in data {
-            let low = byte & 0x0F
-            let high = (byte >> 4) & 0x0F
-            if low <= 9 { digits.append(String(low)) }
-            if high <= 9 { digits.append(String(high)) }
+        digits.append(String((bin.data[1] >> 4) & 0x0F))
+        for i in 2..<5 {
+            digits.append(String(bin.data[i] & 0x0F))
+            digits.append(String((bin.data[i] >> 4) & 0x0F))
         }
-        return digits
-    }
-
-    private static func hexString(_ data: Data) -> String {
-        data.map { String(format: "%02X", $0) }.joined(separator: " ")
+        guard digits.count >= 5 else { return nil }
+        return String(digits.prefix(5))
     }
 }
