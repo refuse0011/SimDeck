@@ -222,6 +222,7 @@ final class VoWiFiManager: ObservableObject {
                     tunnel: resolvedTunnel,
                     identity: identity,
                     homeDomainOverride: customIMSDomain,
+                    customIMEI: customIMEI,
                     usimAuth: usimAuth,
                     log: log
                 )

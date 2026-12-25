@@ -113,6 +113,7 @@ final class IMSClient {
     private let tunnel: UserspaceESPTunnel
     private let identity: USIMIdentity
     private let homeDomainOverride: String?
+    private let customIMEI: String?
     private let usimAuth: USIMAuthProvider
     private let log: LogHandler
 
@@ -136,6 +137,7 @@ final class IMSClient {
         tunnel: UserspaceESPTunnel,
         identity: USIMIdentity,
         homeDomainOverride: String? = nil,
+        customIMEI: String? = nil,
         usimAuth: @escaping USIMAuthProvider,
         log: @escaping LogHandler
     ) {
@@ -143,8 +145,18 @@ final class IMSClient {
         self.tunnel = tunnel
         self.identity = identity
         self.homeDomainOverride = homeDomainOverride
+        self.customIMEI = customIMEI
         self.usimAuth = usimAuth
         self.log = log
+    }
+
+    private func sipInstanceParam() -> String? {
+        guard let raw = customIMEI else { return nil }
+        let digits = raw.filter { $0.isNumber }
+        guard digits.count >= 14 else { return nil }
+        let tac = digits.prefix(8)
+        let snr = digits.dropFirst(8).prefix(6)
+        return "+sip.instance=\"<urn:gsma:imei:\(tac)-\(snr)-0>\""
     }
 
     func register() async throws -> IMSRegistrationResult {
@@ -169,6 +181,12 @@ final class IMSClient {
            let idx = orderedPCSCF.firstIndex(of: preferred), idx > 0 {
             orderedPCSCF.remove(at: idx)
             orderedPCSCF.insert(preferred, at: 0)
+        }
+
+        if let inst = sipInstanceParam() {
+            let suffix = customIMEI.map { String($0.filter(\.isNumber).suffix(4)) } ?? ""
+            log("   IMS Contact 附带 +sip.instance (IMEI …\(suffix))")
+            _ = inst
         }
 
         var lastError: Error?
@@ -196,8 +214,8 @@ final class IMSClient {
     }
 
     private func securityClientHeader() -> String {
-        let base = "alg=hmac-sha-1-96; prot=esp; mod=trans; spi-c=\(clientSPIC); spi-s=\(clientSPIS); port-c=\(clientPortC); port-s=\(clientPortS)"
-        return "ipsec-3gpp; q=0.1; ealg=null; \(base), ipsec-3gpp; q=0.2; ealg=aes-cbc; \(base)"
+        let base = "alg=hmac-sha-1-96;prot=esp;mod=trans;spi-c=\(clientSPIC);spi-s=\(clientSPIS);port-c=\(clientPortC);port-s=\(clientPortS)"
+        return "ipsec-3gpp;q=0.1;ealg=null;\(base),ipsec-3gpp;q=0.2;ealg=aes-cbc;\(base)"
     }
 
     private func registerWithPCSCF(localIP: String, pcscfIP: String, useIPv6: Bool, homeDomain: String, impi: String, impu: String) async throws -> IMSRegistrationResult {
@@ -492,6 +510,12 @@ final class IMSClient {
     ) -> String {
         let hostToken = useIPv6 ? "[\(localIP)]" : localIP
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
+        let contactSuffix: String
+        if let inst = sipInstanceParam() {
+            contactSuffix = ";\(inst);+g.3gpp.smsip"
+        } else {
+            contactSuffix = ";+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.3gpp.smsip"
+        }
         var lines = [
             "REGISTER sip:\(homeDomain) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
@@ -500,7 +524,7 @@ final class IMSClient {
             "To: <\(impu)>",
             "Call-ID: \(callID)",
             "CSeq: \(cseq) REGISTER",
-            "Contact: <sip:\(identity.imsi)@\(hostToken):\(contactPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.3gpp.smsip",
+            "Contact: <sip:\(identity.imsi)@\(hostToken):\(contactPort)>\(contactSuffix)",
             "Expires: 3600",
             "Supported: \(securityVerify != nil ? "path, gruu, sec-agree" : "sec-agree")",
             "Require: sec-agree",
