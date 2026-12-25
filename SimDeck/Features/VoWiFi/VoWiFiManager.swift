@@ -9,6 +9,7 @@ final class VoWiFiManager: ObservableObject {
     @Published private(set) var failedStage: VoWiFiStage?
     @Published var customEPDGOverride = ""
     @Published var customIMSDomain = ""
+    @Published var customPCSCFOverride = ""
     @Published var customAPN = "ims"
     @Published var customIMEI = ""
     @Published var keepaliveSeconds = 20
@@ -140,12 +141,48 @@ final class VoWiFiManager: ObservableObject {
                 self.espTunnel = tunnel
                 self.completedStageIndex = VoWiFiStage.tunnel.rawValue
                 self.activeStage = .ims
-                self.statusSummary = "ESP 隧道已通 (\(tunnel.innerIPv4))，正在发起 IMS SIP REGISTER…"
+
+                // Resolve P-CSCF: manual override -> CP-assigned -> internal DNS lookup over ESP
+                var effectivePCSCF = tunnel.pcscfAddresses
+                let manualPCSCF = customPCSCFOverride.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !manualPCSCF.isEmpty {
+                    effectivePCSCF = [manualPCSCF]
+                    log("   使用手动配置的 P-CSCF: \(manualPCSCF)")
+                } else if effectivePCSCF.isEmpty && !tunnel.dnsAddresses.isEmpty {
+                    let domain = customIMSDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                        ? identity.defaultIMSDomain
+                        : customIMSDomain.trimmingCharacters(in: .whitespacesAndNewlines)
+                    log("   CP 未下发 IPv4 P-CSCF，尝试通过隧道内 DNS (\(tunnel.dnsAddresses.joined(separator: ", "))) 查询…")
+                    let candidates = ["pcscf.\(domain)", "sip.\(domain)", domain]
+                    for dnsIP in tunnel.dnsAddresses where effectivePCSCF.isEmpty {
+                        for host in candidates where effectivePCSCF.isEmpty {
+                            if let ips = try? await Self.queryInternalDNS(session: session, tunnel: tunnel, dnsIP: dnsIP, host: host), !ips.isEmpty {
+                                effectivePCSCF = ips
+                                log("   ✅ 内网 DNS 解析 \(host) → \(ips.joined(separator: ", "))")
+                            }
+                        }
+                    }
+                }
+
+                let resolvedTunnel = UserspaceESPTunnel(
+                    initiatorSPI: tunnel.initiatorSPI,
+                    responderSPI: tunnel.responderSPI,
+                    encKeyOut: tunnel.encKeyOut,
+                    intKeyOut: tunnel.intKeyOut,
+                    encKeyIn: tunnel.encKeyIn,
+                    intKeyIn: tunnel.intKeyIn,
+                    integAlg: tunnel.integAlg,
+                    innerIPv4: tunnel.innerIPv4,
+                    pcscfAddresses: effectivePCSCF,
+                    dnsAddresses: tunnel.dnsAddresses
+                )
+                self.espTunnel = resolvedTunnel
+                self.statusSummary = "ESP 隧道已通 (\(resolvedTunnel.innerIPv4))，正在发起 IMS SIP REGISTER…"
 
                 // Stage 5: IMS SIP REGISTER over userspace ESP tunnel
                 let ims = IMSClient(
                     session: session,
-                    tunnel: tunnel,
+                    tunnel: resolvedTunnel,
                     identity: identity,
                     homeDomainOverride: customIMSDomain,
                     usimAuth: usimAuth,
@@ -223,5 +260,73 @@ final class VoWiFiManager: ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         return f.string(from: Date())
+    }
+
+    /// Minimal UDP/53 DNS A-record query sent inside the live userspace ESP tunnel.
+    private static func queryInternalDNS(
+        session: IKEv2Session,
+        tunnel: UserspaceESPTunnel,
+        dnsIP: String,
+        host: String
+    ) async throws -> [String] {
+        var dns = Data([
+            UInt8.random(in: 0...255), UInt8.random(in: 0...255), // Transaction ID
+            0x01, 0x00, // Standard recursive query
+            0x00, 0x01, // QDCOUNT = 1
+            0x00, 0x00, // ANCOUNT = 0
+            0x00, 0x00, // NSCOUNT = 0
+            0x00, 0x00  // ARCOUNT = 0
+        ])
+        for label in host.split(separator: ".") {
+            let bytes = Data(label.utf8)
+            dns.append(UInt8(bytes.count))
+            dns.append(bytes)
+        }
+        dns.append(contentsOf: [0x00, 0x00, 0x01, 0x00, 0x01]) // End, QTYPE=A, QCLASS=IN
+
+        guard let ipPkt = IPv4UDPPacket.build(
+            srcIP: tunnel.innerIPv4,
+            srcPort: UInt16.random(in: 40000...55000),
+            dstIP: dnsIP,
+            dstPort: 53,
+            payload: dns
+        ) else { return [] }
+
+        let respIP = try await session.exchangeESP(tunnel: tunnel, ipPacket: ipPkt, label: "DNS \(host)", timeout: 3.0)
+        guard let udp = IPv4UDPPacket.parse(respIP) else { return [] }
+        let msg = udp.payload
+        guard msg.count >= 12 else { return [] }
+        let anCount = (Int(msg[6]) << 8) | Int(msg[7])
+        guard anCount > 0 else { return [] }
+
+        // Skip header + question
+        var idx = 12
+        while idx < msg.count && msg[idx] != 0 {
+            if (msg[idx] & 0xC0) == 0xC0 { idx += 2; break }
+            idx += Int(msg[idx]) + 1
+        }
+        if idx < msg.count && msg[idx] == 0 { idx += 1 }
+        idx += 4 // QTYPE + QCLASS
+
+        var ips: [String] = []
+        for _ in 0..<anCount {
+            guard idx < msg.count else { break }
+            if (msg[idx] & 0xC0) == 0xC0 { idx += 2 }
+            else {
+                while idx < msg.count && msg[idx] != 0 { idx += Int(msg[idx]) + 1 }
+                idx += 1
+            }
+            guard idx + 10 <= msg.count else { break }
+            let rType = (Int(msg[idx]) << 8) | Int(msg[idx + 1])
+            let rdLen = (Int(msg[idx + 8]) << 8) | Int(msg[idx + 9])
+            idx += 10
+            guard idx + rdLen <= msg.count else { break }
+            if rType == 1 && rdLen == 4 {
+                let ip = msg.subdata(in: idx..<(idx + 4)).map { String($0) }.joined(separator: ".")
+                ips.append(ip)
+            }
+            idx += rdLen
+        }
+        return ips
     }
 }

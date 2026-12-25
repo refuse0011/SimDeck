@@ -40,6 +40,13 @@ struct VoWiFiConfigSheet: View {
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
                     }
+                    LabeledContent("P-CSCF") {
+                        TextField("留空自动获取", text: $voWiFiManager.customPCSCFOverride)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                    }
                     LabeledContent("IP", value: "ipv4")
                     LabeledContent("IPsec", value: "on")
                     if let identity {
