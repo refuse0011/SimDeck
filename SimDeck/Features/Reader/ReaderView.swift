@@ -45,6 +45,15 @@ struct ReaderView: View {
                     }
 
                     bleSection
+
+                    if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                       let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
+                        Text("SimDeck v\(ver) (\(build))")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.top, 4)
+                    }
                 }
                 .padding()
             }

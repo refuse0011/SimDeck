@@ -171,21 +171,23 @@ final class USBSmartCardReaderManager: ObservableObject {
                     logs.append("EID err: \(error.localizedDescription)")
                 }
 
-                // 5. GetEUICCInfo2 (BF22 00) -> extCardResource (tag 82)
+                // 5. GetEUICCInfo2 (BF22 00) -> extCardResource (tag 84 in SGP.22)
                 let info2Cmd = BERTLV.encode(tag: 0xBF22, value: Data())
                 do {
                     let info2Resp = try await Self.sendES10(card: card, payload: info2Cmd, label: "Info2", logs: &logs)
                     let nodes = BERTLV.parse(info2Resp)
-                    if let extBytes = nodes.first(where: { $0.tag == 0xBF22 })?.first(tag: 0x82)?.value {
+                    if let extBytes = nodes.first(where: { $0.tag == 0xBF22 })?.first(tag: 0x84)?.value {
                         let extNodes = BERTLV.parse(extBytes)
+                        // ETSI TS 102 226: 81=installedApp, 82=freeNonVolatileMemory, 83=freeVolatileMemory
                         if let freeNV = extNodes.first(where: { $0.tag == 0x82 })?.value {
                             info.freeNonVolatileBytes = BERTLV.parseUnsignedInt(freeNV)
                         }
                         if let freeV = extNodes.first(where: { $0.tag == 0x83 })?.value {
                             info.freeVolatileBytes = BERTLV.parseUnsignedInt(freeV)
                         }
+                        logs.append("Info2 mem: NV=\(info.freeNonVolatileBytes ?? 0) RAM=\(info.freeVolatileBytes ?? 0)")
                     } else if !info2Resp.isEmpty {
-                        logs.append("Info2 parse miss: \(Self.hexPreview(info2Resp))")
+                        logs.append("Info2 extCardResource(84) miss: \(Self.hexPreview(info2Resp))")
                     }
                 } catch {
                     logs.append("Info2 err: \(error.localizedDescription)")
@@ -220,37 +222,100 @@ final class USBSmartCardReaderManager: ObservableObject {
         isBusy = true
         lastError = nil
         statusMessage = enabled ? "正在启用 \(profile.displayTitle)…" : "正在禁用 \(profile.displayTitle)…"
+        var opLogs: [String] = []
+        let currentlyEnabled = profiles.first(where: { $0.isEnabled && $0.iccid != profile.iccid })
 
         do {
             try await withCardSession(slotName: slotName) { card, _ in
                 let selectResp = try await Self.transmit(
-                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil
+                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: 0
                 )
                 guard selectResp.sw == 0x9000 else {
                     throw EUICCError.selectISDRFailed(selectResp.sw)
                 }
 
-                let commandTag: UInt32 = enabled ? 0xBF31 : 0xBF32
-                let profileIdentifier = BERTLV.encode(
-                    tag: 0xA0,
-                    value: BERTLV.encode(tag: 0x5A, value: profile.iccidBytes)
+                // Use refreshFlag = 0x00 for USB CCID readers (no modem CAT/STK refresh channel)
+                let firstCode = try await Self.sendProfileStateCommand(
+                    card: card,
+                    target: profile,
+                    enable: enabled,
+                    refreshFlag: false,
+                    logs: &opLogs
                 )
-                let refreshFlag = BERTLV.encode(tag: 0x81, value: Data([0x01]))
-                let cmd = BERTLV.encode(tag: commandTag, children: [profileIdentifier, refreshFlag])
 
-                let resp = try await Self.sendES10(card: card, payload: cmd)
-                let nodes = BERTLV.parse(resp)
-                let resultCode = nodes.first(where: { $0.tag == commandTag })?.first(tag: 0x80)?.value.first
-                if let code = resultCode, code != 0 {
-                    throw EUICCError.es10Error("状态码 \(code)")
+                if firstCode != 0 {
+                    // Fallback when switching directly from another active profile returns 2/5/7
+                    if enabled, let active = currentlyEnabled, (firstCode == 2 || firstCode == 5 || firstCode == 7) {
+                        opLogs.append("Switch fallback: disable active \(active.iccid.suffix(4)) first")
+                        let disCode = try await Self.sendProfileStateCommand(
+                            card: card,
+                            target: active,
+                            enable: false,
+                            refreshFlag: false,
+                            logs: &opLogs
+                        )
+                        guard disCode == 0 else {
+                            throw EUICCError.es10Error(Self.describeResultCode(disCode, isEnable: false))
+                        }
+                        let retryCode = try await Self.sendProfileStateCommand(
+                            card: card,
+                            target: profile,
+                            enable: true,
+                            refreshFlag: false,
+                            logs: &opLogs
+                        )
+                        guard retryCode == 0 else {
+                            throw EUICCError.es10Error(Self.describeResultCode(retryCode, isEnable: true))
+                        }
+                    } else {
+                        throw EUICCError.es10Error(Self.describeResultCode(firstCode, isEnable: enabled))
+                    }
                 }
             }
+            self.debugLogs.append(contentsOf: opLogs)
             isBusy = false
             await readCard(slotName: slotName)
         } catch {
+            self.debugLogs.append(contentsOf: opLogs)
             isBusy = false
             lastError = error.localizedDescription
             statusMessage = error.localizedDescription
+        }
+    }
+
+    private static func sendProfileStateCommand(
+        card: TKSmartCard,
+        target: EUICCProfile,
+        enable: Bool,
+        refreshFlag: Bool,
+        logs: inout [String]
+    ) async throws -> UInt8 {
+        let commandTag: UInt32 = enable ? 0xBF31 : 0xBF32
+        let profileIdentifier = BERTLV.encode(
+            tag: 0xA0,
+            value: BERTLV.encode(tag: 0x5A, value: target.iccidBytes)
+        )
+        let flag = BERTLV.encode(tag: 0x81, value: Data([refreshFlag ? 0x01 : 0x00]))
+        let cmd = BERTLV.encode(tag: commandTag, children: [profileIdentifier, flag])
+
+        let label = enable ? "Enable" : "Disable"
+        let resp = try await sendES10(card: card, payload: cmd, label: label, logs: &logs)
+        let nodes = BERTLV.parse(resp)
+        let resultCode = nodes.first(where: { $0.tag == commandTag })?.first(tag: 0x80)?.value.first ?? 0
+        logs.append("\(label)(\(target.iccid.suffix(4)), refresh=\(refreshFlag ? 1 : 0)): rc=\(resultCode)")
+        return resultCode
+    }
+
+    private static func describeResultCode(_ code: UInt8, isEnable: Bool) -> String {
+        switch code {
+        case 1: return "未找到目标 ICCID / AID (rc=1)"
+        case 2: return isEnable ? "目标 Profile 当前不是禁用状态 (rc=2)" : "目标 Profile 当前不是启用状态 (rc=2)"
+        case 3: return "运营商策略禁止此操作 (rc=3)"
+        case 4: return "错误的重新启用操作 (rc=4)"
+        case 5: return "卡片 CAT 通道忙 (rc=5)"
+        case 7: return "未定义错误 (rc=7)，请重试或拔插读卡器"
+        case 127: return "eUICC 内部错误 (rc=127)"
+        default: return "状态码 \(code)"
         }
     }
 
