@@ -40,6 +40,8 @@ struct VoWiFiConfigSheet: View {
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
                     }
+                    Toggle("连接时自动用 DoH 绕过 Fake-IP", isOn: $voWiFiManager.useDoHBypassFakeIP)
+                        .font(.caption)
                     HStack {
                         Text("真实 ePDG IP (DoH)")
                             .font(.caption)

@@ -13,6 +13,7 @@ final class VoWiFiManager: ObservableObject {
     @Published var customAPN = "ims"
     @Published var customIMEI = ""
     @Published var keepaliveSeconds = 20
+    @Published var useDoHBypassFakeIP = false
     @Published private(set) var cachedRealEPDGIP: String = ""
     @Published private(set) var isRefreshingEPDG = false
     @Published private(set) var negotiatedIKESummary = "自动协商 (AES-128/256 + SHA1/256 + MODP/ECP)"
@@ -127,7 +128,7 @@ final class VoWiFiManager: ObservableObject {
             return
         }
 
-        if EPDGResolver.isFakeIP(primaryIP) && customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        if EPDGResolver.isFakeIP(primaryIP) && useDoHBypassFakeIP && customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             log("ℹ️ 检测到 Fake-IP (\(primaryIP))，自动通过 DoH 查询真实 ePDG IP…")
             if let realIPs = try? await EPDGResolver.resolveRealViaDoH(host: targetHost), let firstReal = realIPs.first {
                 cachedRealEPDGIP = firstReal
