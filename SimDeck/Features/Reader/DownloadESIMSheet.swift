@@ -1,4 +1,7 @@
 import SwiftUI
+import PhotosUI
+import CoreImage
+import UIKit
 
 struct DownloadESIMSheet: View {
     @Environment(\.dismiss) private var dismiss
@@ -7,6 +10,8 @@ struct DownloadESIMSheet: View {
     @State private var lpaInput = ""
     @State private var confirmationCode = ""
     @State private var showingScanner = false
+    @State private var selectedPhotoItem: PhotosPickerItem?
+    @State private var photoScanMessage: String?
 
     private var parsedLPA: LPAActivationCode? {
         LPAActivationCode.parse(lpaInput)
@@ -22,6 +27,17 @@ struct DownloadESIMSheet: View {
                         Label("扫描 eSIM 二维码", systemImage: "qrcode.viewfinder")
                     }
                     .disabled(usbReader.isDownloading)
+
+                    PhotosPicker(selection: $selectedPhotoItem, matching: .images, photoLibrary: .shared()) {
+                        Label("从相册选择二维码图片", systemImage: "photo.on.rectangle")
+                    }
+                    .disabled(usbReader.isDownloading)
+
+                    if let photoScanMessage {
+                        Text(photoScanMessage)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
 
                     TextField("或粘贴 LPA:1$SM-DP+$MatchingID", text: $lpaInput, axis: .vertical)
                         .lineLimit(2...4)
@@ -124,10 +140,57 @@ struct DownloadESIMSheet: View {
             .onAppear {
                 usbReader.resetDownloadState()
             }
+            .onChange(of: selectedPhotoItem) { _, newItem in
+                guard let newItem else { return }
+                photoScanMessage = nil
+                Task {
+                    await decodeQRCode(from: newItem)
+                }
+            }
             .sheet(isPresented: $showingScanner) {
                 QRScannerSheet { code in
+                    photoScanMessage = nil
                     lpaInput = code
                 }
+            }
+        }
+    }
+
+    private func decodeQRCode(from item: PhotosPickerItem) async {
+        do {
+            guard let data = try await item.loadTransferable(type: Data.self),
+                  let uiImage = UIImage(data: data),
+                  let ciImage = CIImage(image: uiImage) else {
+                await MainActor.run {
+                    photoScanMessage = "无法读取所选图片，请换一张重试。"
+                }
+                return
+            }
+
+            let detector = CIDetector(
+                ofType: CIDetectorTypeQRCode,
+                context: nil,
+                options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+            )
+            let features = detector?.features(in: ciImage) ?? []
+            let qrMessages = features.compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+
+            await MainActor.run {
+                if let lpa = qrMessages.first(where: { $0.uppercased().hasPrefix("LPA:1$") }) {
+                    lpaInput = lpa
+                    photoScanMessage = nil
+                } else if let first = qrMessages.first {
+                    lpaInput = first
+                    photoScanMessage = "识别到二维码，但似乎不是标准 LPA:1$ 格式，请检查。"
+                } else {
+                    photoScanMessage = "未在图片中识别到二维码，请确认图片清晰且包含完整二维码。"
+                }
+                selectedPhotoItem = nil
+            }
+        } catch {
+            await MainActor.run {
+                photoScanMessage = "读取相册图片失败：\(error.localizedDescription)"
+                selectedPhotoItem = nil
             }
         }
     }
