@@ -121,6 +121,7 @@ final class VoWiFiManager: ObservableObject {
                 serverIP: primaryIP,
                 port: port,
                 identity: identity,
+                customIMEI: customIMEI,
                 usimAuth: { rand, autn in
                     await MainActor.run {
                         self.completedStageIndex = max(self.completedStageIndex, VoWiFiStage.ike.rawValue)

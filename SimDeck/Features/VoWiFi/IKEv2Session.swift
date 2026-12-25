@@ -33,6 +33,7 @@ final class IKEv2Session {
     private let serverIP: String
     private let port: UInt16
     private let identity: USIMIdentity
+    private let customIMEI: String
     private let log: LogHandler
     private let usimAuth: USIMAuthProvider
 
@@ -62,12 +63,14 @@ final class IKEv2Session {
         serverIP: String,
         port: UInt16 = 4500,
         identity: USIMIdentity,
+        customIMEI: String = "",
         usimAuth: @escaping USIMAuthProvider,
         log: @escaping LogHandler
     ) {
         self.serverIP = serverIP
         self.port = port
         self.identity = identity
+        self.customIMEI = customIMEI.filter(\.isNumber)
         self.usimAuth = usimAuth
         self.log = log
     }
@@ -218,7 +221,7 @@ final class IKEv2Session {
         lastIDiBody = Data([0x03, 0x00, 0x00, 0x00]) + Data(nai.utf8) // ID_RFC822_ADDR
         let idrBody = Data([0x02, 0x00, 0x00, 0x00]) + Data("ims".utf8) // ID_FQDN = "ims"
 
-        let auth1Inner: [(UInt8, Data)] = [
+        var auth1Inner: [(UInt8, Data)] = [
             (35, lastIDiBody),              // IDi
             (36, idrBody),                  // IDr
             (47, buildCFGRequest()),        // CP(CFG_REQUEST)
@@ -226,6 +229,11 @@ final class IKEv2Session {
             (44, buildAllIPv4TS()),         // TSi
             (45, buildAllIPv4TS())          // TSr
         ]
+        // Optional 3GPP DEVICE_IDENTITY (Notify 41101) with BCD IMEI if configured
+        if customIMEI.count == 15, let devIdNotify = buildDeviceIdentityNotify(imei: customIMEI) {
+            auth1Inner.append((41, devIdNotify))
+            log("   附带 DEVICE_IDENTITY (IMEI …\(customIMEI.suffix(4)))")
+        }
         var respPayloads = try await sendEncryptedIKEAuth(conn: conn, keys: derived, inner: auth1Inner, label: "IKE_AUTH #1")
 
         // 3. EAP-AKA challenge loop
@@ -261,11 +269,30 @@ final class IKEv2Session {
             if eapCode == 4 {
                 throw IKEv2SessionError.unsupportedEAP("ePDG 返回 EAP-Failure")
             }
-            guard eapCode == 1, eap.count >= 8 else {
-                throw IKEv2SessionError.unsupportedEAP("未知 EAP code=\(eapCode)")
+            guard eapCode == 1, eap.count >= 5 else {
+                throw IKEv2SessionError.unsupportedEAP("未知 EAP code=\(eapCode) len=\(eap.count)")
             }
 
             let eapType = eap[4]
+            // RFC 3748 EAP-Request/Identity (type=1) — used by Lebara UK (23487) etc.
+            if eapType == 1 {
+                log("→ 收到 EAP-Request/Identity，回复 NAI…")
+                var idResp = Data([2, eapId])
+                let totalLen = 5 + nai.utf8.count
+                idResp.append(contentsOf: [UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF), 1])
+                idResp.append(Data(nai.utf8))
+                respPayloads = try await sendEncryptedIKEAuth(
+                    conn: conn,
+                    keys: derived,
+                    inner: [(48, idResp)],
+                    label: "IKE_AUTH #\(authLoop + 1) (EAP-Identity)"
+                )
+                continue
+            }
+
+            guard eap.count >= 8 else {
+                throw IKEv2SessionError.unsupportedEAP("EAP-AKA 报文过短 (len=\(eap.count))")
+            }
             let subtype = eap[5]
             guard eapType == 23 else {
                 throw IKEv2SessionError.unsupportedEAP("期望 EAP-AKA (23)，实际收到 type=\(eapType)")
@@ -620,7 +647,8 @@ final class IKEv2Session {
             if let n = plain.first(where: { $0.type == 41 }), let err = fatalNotifyDescription(n.body) {
                 throw IKEv2SessionError.notifyError(err)
             }
-            throw IKEv2SessionError.invalidResponse("收到非加密载荷 next=\(packet[16])")
+            let preview = packet.prefix(28).map { String(format: "%02X", $0) }.joined(separator: " ")
+            throw IKEv2SessionError.invalidResponse("收到非加密载荷 next=\(packet[16]) hdr=\(preview)")
         }
 
         let authPart = packet.prefix(packet.count - icvLen)
@@ -719,6 +747,26 @@ final class IKEv2Session {
             UInt8(total & 0xFF)
         ])
         return hdr + body
+    }
+
+    private func buildDeviceIdentityNotify(imei: String) -> Data? {
+        // 3GPP TS 24.302 DEVICE_IDENTITY (Notify type = 41101 = 0xA08D)
+        let digits = Array(imei).compactMap { UInt8(String($0)) }
+        guard digits.count == 15 else { return nil }
+        // Protocol ID=0, SPI size=0, Notify type=41101 (0xA08D)
+        // Value: length(2), identity type=1 (IMEI), 8 bytes TBCD (odd digit first nibble + 0xF pad)
+        var tbcd = Data()
+        var i = 0
+        while i < digits.count {
+            let low = digits[i]
+            let high = (i + 1 < digits.count) ? digits[i + 1] : 0x0F
+            tbcd.append((high << 4) | low)
+            i += 2
+        }
+        var body = Data([0x00, 0x00, 0xA0, 0x8D])
+        body.append(contentsOf: [0x00, 0x09, 0x01])
+        body.append(tbcd)
+        return body
     }
 
     private func buildCFGRequest() -> Data {
@@ -899,20 +947,34 @@ final class IKEv2Session {
             queue.asyncAfter(deadline: .now() + timeout) {
                 finish(.failure(IKEv2SessionError.timeout(label)))
             }
-            conn.send(content: packet, completion: .contentProcessed { sendErr in
-                if let sendErr { finish(.failure(sendErr)); return }
+            @Sendable func readNext() {
                 conn.receiveMessage { data, _, _, recvErr in
                     if let recvErr { finish(.failure(recvErr)); return }
                     guard let data else {
                         finish(.failure(IKEv2SessionError.invalidResponse("收到空响应")))
                         return
                     }
+                    let ike: Data
                     if isNATT && data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0]) {
-                        finish(.success(data.subdata(in: 4..<data.count)))
+                        ike = data.subdata(in: 4..<data.count)
+                    } else if isNATT && data.count <= 1 {
+                        // NAT-T keepalive
+                        readNext()
+                        return
                     } else {
-                        finish(.success(data))
+                        ike = data
                     }
+                    // Skip stray non-IKEv2 packets (e.g. leftover ESP datagrams on UDP/4500)
+                    guard ike.count >= 28 && ike[17] == 0x20 else {
+                        readNext()
+                        return
+                    }
+                    finish(.success(ike))
                 }
+            }
+            conn.send(content: packet, completion: .contentProcessed { sendErr in
+                if let sendErr { finish(.failure(sendErr)); return }
+                readNext()
             })
         }
     }
