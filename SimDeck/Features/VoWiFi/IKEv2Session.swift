@@ -1010,16 +1010,27 @@ final class IKEv2Session {
         }
     }
 
-    private func exchange(conn: NWConnection, packet: Data, label: String, timeout: Double = 6.0) async throws -> Data {
+    private func exchange(conn: NWConnection, packet: Data, label: String, timeout: Double = 7.5) async throws -> Data {
         let isNATT = (self.port == 4500)
         return try await withCheckedThrowingContinuation { cont in
             let lock = NSLock()
             var done = false
+            @Sendable func isDone() -> Bool {
+                lock.lock(); defer { lock.unlock() }
+                return done
+            }
             @Sendable func finish(_ res: Result<Data, Error>) {
                 lock.lock(); defer { lock.unlock() }
                 guard !done else { return }
                 done = true
                 cont.resume(with: res)
+            }
+            for (idx, delay) in [2.0, 4.5].enumerated() where delay < timeout {
+                queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard !isDone() else { return }
+                    self?.log("→ \(label) 第 \(idx + 1) 次无响应，自动重传…")
+                    conn.send(content: packet, completion: .contentProcessed { _ in })
+                }
             }
             queue.asyncAfter(deadline: .now() + timeout) {
                 finish(.failure(IKEv2SessionError.timeout(label)))
