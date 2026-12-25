@@ -144,11 +144,10 @@ final class IMSClient {
     }
 
     func register() async throws -> IMSRegistrationResult {
-        guard !tunnel.innerIPv4.isEmpty else {
-            throw IMSClientError.missingConfig("未分配内网 IPv4")
-        }
-        guard !tunnel.pcscfAddresses.isEmpty else {
-            throw IMSClientError.missingConfig("未下发 P-CSCF 地址")
+        let hasIPv4 = !tunnel.innerIPv4.isEmpty && !tunnel.pcscfAddresses.isEmpty
+        let hasIPv6 = !tunnel.innerIPv6.isEmpty && !tunnel.pcscfIPv6Addresses.isEmpty
+        guard hasIPv4 || hasIPv6 else {
+            throw IMSClientError.missingConfig("未分配可用的内网 IP 或 P-CSCF 地址")
         }
 
         let trimmedOverride = homeDomainOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -156,8 +155,12 @@ final class IMSClient {
         let impi = "\(identity.imsi)@\(homeDomain)"
         let impu = "sip:\(identity.imsi)@\(homeDomain)"
 
-        let cacheKey = "simdeck.last_pcscf.\(identity.plmn)"
-        var orderedPCSCF = tunnel.pcscfAddresses
+        let useIPv6 = !hasIPv4 && hasIPv6
+        let localIP = useIPv6 ? tunnel.innerIPv6 : tunnel.innerIPv4
+        let candidates = useIPv6 ? tunnel.pcscfIPv6Addresses : tunnel.pcscfAddresses
+
+        let cacheKey = "simdeck.last_pcscf.\(identity.plmn).\(useIPv6 ? "v6" : "v4")"
+        var orderedPCSCF = candidates
         if let preferred = UserDefaults.standard.string(forKey: cacheKey),
            let idx = orderedPCSCF.firstIndex(of: preferred), idx > 0 {
             orderedPCSCF.remove(at: idx)
@@ -167,7 +170,14 @@ final class IMSClient {
         var lastError: Error?
         for pcscfIP in orderedPCSCF {
             do {
-                let res = try await registerWithPCSCF(pcscfIP: pcscfIP, homeDomain: homeDomain, impi: impi, impu: impu)
+                let res = try await registerWithPCSCF(
+                    localIP: localIP,
+                    pcscfIP: pcscfIP,
+                    useIPv6: useIPv6,
+                    homeDomain: homeDomain,
+                    impi: impi,
+                    impu: impu
+                )
                 UserDefaults.standard.set(pcscfIP, forKey: cacheKey)
                 return res
             } catch {
@@ -183,9 +193,11 @@ final class IMSClient {
         return "ipsec-3gpp; q=0.1; ealg=null; \(base), ipsec-3gpp; q=0.2; ealg=aes-cbc; \(base)"
     }
 
-    private func registerWithPCSCF(pcscfIP: String, homeDomain: String, impi: String, impu: String) async throws -> IMSRegistrationResult {
+    private func registerWithPCSCF(localIP: String, pcscfIP: String, useIPv6: Bool, homeDomain: String, impi: String, impu: String) async throws -> IMSRegistrationResult {
         // 1. Initial SIP REGISTER (unprotected, advertising Security-Client: ipsec-3gpp)
         let req1 = buildRegister(
+            localIP: localIP,
+            useIPv6: useIPv6,
             homeDomain: homeDomain,
             impu: impu,
             viaPort: localPort,
@@ -194,8 +206,8 @@ final class IMSClient {
             securityClient: securityClientHeader(),
             securityVerify: nil
         )
-        log("→ ESP 发送 SIP REGISTER #1 (\(req1.utf8.count)B) 至 \(pcscfIP):\(remotePort)")
-        let resp1 = try await sendAndReceiveSIPPlain(req1, to: pcscfIP, label: "SIP REGISTER #1")
+        log("→ ESP 发送 SIP REGISTER #1 (\(req1.utf8.count)B) 至 \(pcscfIP):\(remotePort) [\(useIPv6 ? "IPv6" : "IPv4")]")
+        let resp1 = try await sendAndReceiveSIPPlain(req1, localIP: localIP, to: pcscfIP, useIPv6: useIPv6, label: "SIP REGISTER #1")
         let parsed1 = parseSIPResponse(resp1)
         log("← SIP 响应 #1: \(parsed1.statusCode) \(parsed1.reason)")
 
@@ -236,6 +248,8 @@ final class IMSClient {
             cseq += 1
             let resyncAuth = "Digest username=\"\(impi)\", realm=\"\(realm)\", nonce=\"\(nonceB64)\", uri=\"sip:\(homeDomain)\", response=\"\", auts=\"\(autsB64)\""
             let reqSync = buildRegister(
+                localIP: localIP,
+                useIPv6: useIPv6,
                 homeDomain: homeDomain,
                 impu: impu,
                 viaPort: localPort,
@@ -244,7 +258,7 @@ final class IMSClient {
                 securityClient: securityClientHeader(),
                 securityVerify: nil
             )
-            let respSync = try await sendAndReceiveSIPPlain(reqSync, to: pcscfIP, label: "SIP REGISTER (resync)")
+            let respSync = try await sendAndReceiveSIPPlain(reqSync, localIP: localIP, to: pcscfIP, useIPv6: useIPv6, label: "SIP REGISTER (resync)")
             let parsedSync = parseSIPResponse(respSync)
             log("← SIP resync 响应: \(parsedSync.statusCode) \(parsedSync.reason)")
             throw IMSClientError.rejected(parsedSync.statusCode, "\(parsedSync.reason) (已完成 AUTS 同步，请重试)")
@@ -290,6 +304,8 @@ final class IMSClient {
             if let secServerHeader, var gm = parseSecurityServer(secServerHeader, ik: ik, ck: ck) {
                 log("   Gm IPsec 就绪: ealg=\(gm.ealgNull ? "null" : "aes-cbc") port-s=\(gm.serverPortS) spi-s=\(gm.serverSPI)")
                 let req2 = buildRegister(
+                    localIP: localIP,
+                    useIPv6: useIPv6,
                     homeDomain: homeDomain,
                     impu: impu,
                     viaPort: clientPortS,
@@ -298,7 +314,7 @@ final class IMSClient {
                     securityClient: securityClientHeader(),
                     securityVerify: secServerHeader
                 )
-                let resp2 = try await sendAndReceiveSIPGmIPsec(req2, to: pcscfIP, gm: &gm, label: "SIP REGISTER #2 [IPsec]")
+                let resp2 = try await sendAndReceiveSIPGmIPsec(req2, localIP: localIP, to: pcscfIP, useIPv6: useIPv6, gm: &gm, label: "SIP REGISTER #2 [IPsec]")
                 let parsed2 = parseSIPResponse(resp2)
                 log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
                 if parsed2.statusCode == 200 {
@@ -312,6 +328,8 @@ final class IMSClient {
                 throw IMSClientError.rejected(parsed2.statusCode, parsed2.reason)
             } else {
                 let req2 = buildRegister(
+                    localIP: localIP,
+                    useIPv6: useIPv6,
                     homeDomain: homeDomain,
                     impu: impu,
                     viaPort: localPort,
@@ -321,7 +339,7 @@ final class IMSClient {
                     securityVerify: nil
                 )
                 log("→ ESP 发送 SIP REGISTER #2 (AKAv1-MD5)…")
-                let resp2 = try await sendAndReceiveSIPPlain(req2, to: pcscfIP, label: "SIP REGISTER #2")
+                let resp2 = try await sendAndReceiveSIPPlain(req2, localIP: localIP, to: pcscfIP, useIPv6: useIPv6, label: "SIP REGISTER #2")
                 let parsed2 = parseSIPResponse(resp2)
                 log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
                 if parsed2.statusCode == 200 {
@@ -337,19 +355,30 @@ final class IMSClient {
         }
     }
 
-    private func sendAndReceiveSIPPlain(_ sipText: String, to pcscfIP: String, label: String) async throws -> String {
-        let frags = IPv4UDPPacket.buildFragments(
-            srcIP: tunnel.innerIPv4,
-            srcPort: localPort,
-            dstIP: pcscfIP,
-            dstPort: remotePort,
-            payload: Data(sipText.utf8)
-        )
-        guard !frags.isEmpty else {
-            throw IMSClientError.missingConfig("构造 IPv4/UDP 包失败")
+    private func sendAndReceiveSIPPlain(_ sipText: String, localIP: String, to pcscfIP: String, useIPv6: Bool, label: String) async throws -> String {
+        let sipData = Data(sipText.utf8)
+        let frags: [Data]
+        let outerNH: UInt8 = useIPv6 ? 41 : 4
+        if useIPv6 {
+            guard let udp = IPv6UDPPacket.buildUDP(srcIP: localIP, srcPort: localPort, dstIP: pcscfIP, dstPort: remotePort, payload: sipData) else {
+                throw IMSClientError.missingConfig("构造 IPv6/UDP 包失败")
+            }
+            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 17, payload: udp, maxPacketBytes: 1280)
+        } else {
+            frags = IPv4UDPPacket.buildFragments(srcIP: localIP, srcPort: localPort, dstIP: pcscfIP, dstPort: remotePort, payload: sipData)
         }
-        try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, label: label)
+        guard !frags.isEmpty else {
+            throw IMSClientError.missingConfig("构造 IP/UDP 包失败")
+        }
+        try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
         let inboundIP = try await session.receiveESPPacket(tunnel: tunnel, label: label, timeout: 6.0)
+        if useIPv6 {
+            guard let p6 = IPv6UDPPacket.parsePacket(inboundIP), p6.nextHeader == 17, p6.payload.count > 8,
+                  let text = String(data: p6.payload.subdata(in: 8..<p6.payload.count), encoding: .utf8) else {
+                throw IMSClientError.invalidChallenge("收到非 IPv6/UDP 响应 (\(inboundIP.count)B)")
+            }
+            return text
+        }
         guard let udp = IPv4UDPPacket.parse(inboundIP),
               let text = String(data: udp.payload, encoding: .utf8) else {
             throw IMSClientError.invalidChallenge("收到非 UDP/UTF-8 响应 (\(inboundIP.count)B)")
@@ -357,24 +386,50 @@ final class IMSClient {
         return text
     }
 
-    private func sendAndReceiveSIPGmIPsec(_ sipText: String, to pcscfIP: String, gm: inout GmIPsecParams, label: String) async throws -> String {
+    private func sendAndReceiveSIPGmIPsec(_ sipText: String, localIP: String, to pcscfIP: String, useIPv6: Bool, gm: inout GmIPsecParams, label: String) async throws -> String {
         let sipData = Data(sipText.utf8)
-        let udpLen = UInt16(8 + sipData.count)
-        let udp = Data([
-            UInt8(clientPortC >> 8), UInt8(clientPortC & 0xFF),
-            UInt8(gm.serverPortS >> 8), UInt8(gm.serverPortS & 0xFF),
-            UInt8(udpLen >> 8), UInt8(udpLen & 0xFF),
-            0x00, 0x00
-        ]) + sipData
-        let gmESP = try gm.wrapESP(udpDatagram: udp)
-        guard let rawIP = IPv4UDPPacket.buildRawIPv4(srcIP: tunnel.innerIPv4, dstIP: pcscfIP, proto: 50, payload: gmESP) else {
-            throw IMSClientError.missingConfig("构造 Gm IPsec IPv4 包失败")
+        let udp: Data
+        if useIPv6 {
+            guard let u6 = IPv6UDPPacket.buildUDP(srcIP: localIP, srcPort: clientPortC, dstIP: pcscfIP, dstPort: gm.serverPortS, payload: sipData) else {
+                throw IMSClientError.missingConfig("构造 Gm IPv6/UDP 失败")
+            }
+            udp = u6
+        } else {
+            let udpLen = UInt16(8 + sipData.count)
+            udp = Data([
+                UInt8(clientPortC >> 8), UInt8(clientPortC & 0xFF),
+                UInt8(gm.serverPortS >> 8), UInt8(gm.serverPortS & 0xFF),
+                UInt8(udpLen >> 8), UInt8(udpLen & 0xFF),
+                0x00, 0x00
+            ]) + sipData
         }
-        let frags = IPv4UDPPacket.fragmentIPv4(rawIP, maxBytesPerFragment: 1276)
-        log("→ \(label) \(sipData.count)B :\(clientPortC) → \(pcscfIP):\(gm.serverPortS) (\(frags.count) 片)")
-        try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, label: label)
+        let gmESP = try gm.wrapESP(udpDatagram: udp)
+        let outerNH: UInt8 = useIPv6 ? 41 : 4
+        let frags: [Data]
+        if useIPv6 {
+            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1280)
+        } else {
+            guard let rawIP = IPv4UDPPacket.buildRawIPv4(srcIP: localIP, dstIP: pcscfIP, proto: 50, payload: gmESP) else {
+                throw IMSClientError.missingConfig("构造 Gm IPsec IPv4 包失败")
+            }
+            frags = IPv4UDPPacket.fragmentIPv4(rawIP, maxBytesPerFragment: 1276)
+        }
+        log("→ \(label) \(sipData.count)B :\(clientPortC) → \(pcscfIP):\(gm.serverPortS) (\(frags.count) 片, \(useIPv6 ? "IPv6" : "IPv4"))")
+        try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
 
         let inboundIP = try await session.receiveESPPacket(tunnel: tunnel, label: label, timeout: 6.0)
+        if useIPv6, let p6 = IPv6UDPPacket.parsePacket(inboundIP) {
+            if p6.nextHeader == 50 {
+                let innerUDP = try gm.unwrapESP(espPacket: p6.payload)
+                guard innerUDP.count > 8, let text = String(data: innerUDP.subdata(in: 8..<innerUDP.count), encoding: .utf8) else {
+                    throw IMSClientError.invalidChallenge("Gm IPv6 解包后 UDP 无效")
+                }
+                return text
+            } else if p6.nextHeader == 17, p6.payload.count > 8,
+                      let text = String(data: p6.payload.subdata(in: 8..<p6.payload.count), encoding: .utf8) {
+                return text
+            }
+        }
         if let raw = IPv4UDPPacket.parseRawIPv4(inboundIP), raw.proto == 50 {
             let innerUDP = try gm.unwrapESP(espPacket: raw.payload)
             guard innerUDP.count > 8, let text = String(data: innerUDP.subdata(in: 8..<innerUDP.count), encoding: .utf8) else {
@@ -388,6 +443,8 @@ final class IMSClient {
     }
 
     private func buildRegister(
+        localIP: String,
+        useIPv6: Bool,
         homeDomain: String,
         impu: String,
         viaPort: UInt16,
@@ -396,16 +453,17 @@ final class IMSClient {
         securityClient: String?,
         securityVerify: String?
     ) -> String {
+        let hostToken = useIPv6 ? "[\(localIP)]" : localIP
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(12).lowercased())"
         var lines = [
             "REGISTER sip:\(homeDomain) SIP/2.0",
-            "Via: SIP/2.0/UDP \(tunnel.innerIPv4):\(viaPort);branch=\(branch);rport",
+            "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
             "Max-Forwards: 70",
             "From: <\(impu)>;tag=\(fromTag)",
             "To: <\(impu)>",
             "Call-ID: \(callID)",
             "CSeq: \(cseq) REGISTER",
-            "Contact: <sip:\(identity.imsi)@\(tunnel.innerIPv4):\(contactPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.3gpp.smsip",
+            "Contact: <sip:\(identity.imsi)@\(hostToken):\(contactPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.3gpp.smsip",
             "Expires: 3600",
             "Supported: path, gruu, sec-agree",
             "Require: sec-agree",

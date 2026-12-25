@@ -148,7 +148,7 @@ final class VoWiFiManager: ObservableObject {
                 if !manualPCSCF.isEmpty {
                     effectivePCSCF = [manualPCSCF]
                     log("   使用手动配置的 P-CSCF: \(manualPCSCF)")
-                } else if effectivePCSCF.isEmpty && !tunnel.dnsAddresses.isEmpty {
+                } else if effectivePCSCF.isEmpty && tunnel.pcscfIPv6Addresses.isEmpty && !tunnel.dnsAddresses.isEmpty {
                     let domain = customIMSDomain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                         ? identity.defaultIMSDomain
                         : customIMSDomain.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -173,11 +173,14 @@ final class VoWiFiManager: ObservableObject {
                     intKeyIn: tunnel.intKeyIn,
                     integAlg: tunnel.integAlg,
                     innerIPv4: tunnel.innerIPv4,
+                    innerIPv6: tunnel.innerIPv6,
                     pcscfAddresses: effectivePCSCF,
+                    pcscfIPv6Addresses: tunnel.pcscfIPv6Addresses,
                     dnsAddresses: tunnel.dnsAddresses
                 )
                 self.espTunnel = resolvedTunnel
-                self.statusSummary = "ESP 隧道已通 (\(resolvedTunnel.innerIPv4))，正在发起 IMS SIP REGISTER…"
+                let innerDisplay = resolvedTunnel.innerIPv4.isEmpty ? resolvedTunnel.innerIPv6 : resolvedTunnel.innerIPv4
+                self.statusSummary = "ESP 隧道已通 (\(innerDisplay))，正在发起 IMS SIP REGISTER…"
 
                 // Stage 5: IMS SIP REGISTER over userspace ESP tunnel
                 let ims = IMSClient(
@@ -194,7 +197,7 @@ final class VoWiFiManager: ObservableObject {
                     self.completedStageIndex = VoWiFiStage.ready.rawValue
                     self.activeStage = nil
                     let uriPart = reg.associatedURI.map { " · \($0)" } ?? ""
-                    self.statusSummary = "✅ IMS 已注册就绪！\(tunnel.innerIPv4)\(uriPart)"
+                    self.statusSummary = "✅ IMS 已注册就绪！\(innerDisplay)\(uriPart)"
                     log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
                 } catch {
                     self.failedStage = .ims

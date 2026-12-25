@@ -399,15 +399,19 @@ final class IKEv2Session {
 
         // 5. Parse CFG_REPLY (inner IPv4 + DNS + P-CSCF) and SAr2 (ESP SPI)
         var innerIPv4 = ""
+        var innerIPv6 = ""
         var dns: [String] = []
         var pcscf: [String] = []
+        var pcscf6: [String] = []
         var responderESPSPI = Data(repeating: 0, count: 4)
 
         if let cp = finalResp.first(where: { $0.type == 47 }) {
             let cfg = parseCFGReply(cp.body)
             innerIPv4 = cfg.innerIPv4
+            innerIPv6 = cfg.innerIPv6
             dns = cfg.dns
             pcscf = cfg.pcscf
+            pcscf6 = cfg.pcscf6
             log("   CP 属性: \(cfg.summary)")
         } else {
             log("   CP 属性: <missing>")
@@ -435,7 +439,12 @@ final class IKEv2Session {
         )
         let espSuiteStr = "\(espSuite.encrKeyBytes == 16 ? "AES-128-CBC" : "AES-256-CBC") / \(espSuite.integAlg == 2 ? "HMAC-SHA1-96" : (espSuite.integAlg == 13 ? "HMAC-SHA384-192" : "HMAC-SHA256-128"))"
         log("✅ ESP 隧道建立成功！套件=\(espSuiteStr)  SPIout=\(hex(responderESPSPI)) SPIin=\(hex(initiatorESPSPI))")
-        log("   内网 IP=\(innerIPv4.isEmpty ? "—" : innerIPv4)  P-CSCF=\(pcscf.joined(separator: ", "))")
+        if !innerIPv4.isEmpty || !pcscf.isEmpty {
+            log("   内网 IPv4=\(innerIPv4.isEmpty ? "—" : innerIPv4)  P-CSCF=\(pcscf.joined(separator: ", "))")
+        }
+        if !innerIPv6.isEmpty || !pcscf6.isEmpty {
+            log("   内网 IPv6=\(innerIPv6.isEmpty ? "—" : innerIPv6)  P-CSCF6=\(pcscf6.joined(separator: ", "))")
+        }
 
         return UserspaceESPTunnel(
             initiatorSPI: initiatorESPSPI,
@@ -446,18 +455,20 @@ final class IKEv2Session {
             intKeyIn: childKeys.intR,
             integAlg: espSuite.integAlg,
             innerIPv4: innerIPv4,
+            innerIPv6: innerIPv6,
             pcscfAddresses: pcscf,
+            pcscfIPv6Addresses: pcscf6,
             dnsAddresses: dns
         )
     }
 
-    func sendESPPackets(tunnel: UserspaceESPTunnel, ipPackets: [Data], label: String) async throws {
+    func sendESPPackets(tunnel: UserspaceESPTunnel, ipPackets: [Data], nextHeader: UInt8 = 4, label: String) async throws {
         guard let conn = self.connection else {
             throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
         }
         for (i, pkt) in ipPackets.enumerated() {
-            let espOut = try tunnel.encapsulate(ipPacket: pkt, nextHeader: 4)
-            log("   [ESP TX \(i + 1)/\(ipPackets.count)] \(label) raw=\(pkt.count)B esp=\(espOut.count)B")
+            let espOut = try tunnel.encapsulate(ipPacket: pkt, nextHeader: nextHeader)
+            log("   [ESP TX \(i + 1)/\(ipPackets.count)] \(label) raw=\(pkt.count)B esp=\(espOut.count)B nh=\(nextHeader)")
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 conn.send(content: espOut, completion: .contentProcessed { err in
                     if let err { cont.resume(throwing: err) }
@@ -795,8 +806,12 @@ final class IKEv2Session {
         var data = Data([0x01, 0x00, 0x00, 0x00]) // CFG_REQUEST
         data.append(contentsOf: [0x00, 0x01, 0x00, 0x00]) // INTERNAL_IP4_ADDRESS (1)
         data.append(contentsOf: [0x00, 0x03, 0x00, 0x00]) // INTERNAL_IP4_DNS (3)
+        data.append(contentsOf: [0x00, 0x08, 0x00, 0x00]) // INTERNAL_IP6_ADDRESS (8)
+        data.append(contentsOf: [0x00, 0x0A, 0x00, 0x00]) // INTERNAL_IP6_DNS (10)
         data.append(contentsOf: [0x00, 0x14, 0x00, 0x00]) // P_CSCF_IP4_ADDRESS (20)
+        data.append(contentsOf: [0x00, 0x15, 0x00, 0x00]) // P_CSCF_IP6_ADDRESS (21)
         data.append(contentsOf: [0x40, 0x00, 0x00, 0x00]) // 3GPP P_CSCF_IP4_ADDRESS (16384)
+        data.append(contentsOf: [0x40, 0x02, 0x00, 0x00]) // 3GPP P_CSCF_IP6_ADDRESS (16386)
         return data
     }
 
@@ -847,13 +862,19 @@ final class IKEv2Session {
     }
 
     private func buildAllIPv4TS() -> Data {
-        // 1 selector, TS_IPV4_ADDR_RANGE (7), proto=0, len=16, ports 0..65535, 0.0.0.0..255.255.255.255
+        // Dual-stack traffic selector: IPv4 all + IPv6 all
         return Data([
-            0x01, 0x00, 0x00, 0x00,
+            0x02, 0x00, 0x00, 0x00,
+            // TS_IPV4_ADDR_RANGE (7), len=16
             0x07, 0x00, 0x00, 0x10,
             0x00, 0x00, 0xFF, 0xFF,
             0x00, 0x00, 0x00, 0x00,
-            0xFF, 0xFF, 0xFF, 0xFF
+            0xFF, 0xFF, 0xFF, 0xFF,
+            // TS_IPV6_ADDR_RANGE (8), len=40
+            0x08, 0x00, 0x00, 0x28,
+            0x00, 0x00, 0xFF, 0xFF,
+            0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+            0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF
         ])
     }
 
@@ -1045,10 +1066,12 @@ final class IKEv2Session {
         return out
     }
 
-    private func parseCFGReply(_ data: Data) -> (innerIPv4: String, dns: [String], pcscf: [String], summary: String) {
+    private func parseCFGReply(_ data: Data) -> (innerIPv4: String, innerIPv6: String, dns: [String], pcscf: [String], pcscf6: [String], summary: String) {
         var inner = ""
+        var inner6 = ""
         var dns: [String] = []
         var pcscf: [String] = []
+        var pcscf6: [String] = []
         var desc: [String] = []
         var offset = 4 // skip CFG_REPLY header
         while offset + 4 <= data.count {
@@ -1065,18 +1088,18 @@ final class IKEv2Session {
                 else if type == 3 { dns.append(ip) }
                 else if type == 16384 || type == 20 { pcscf.append(ip) }
             } else if len == 16 {
-                var groups: [String] = []
-                var idx = 0
-                while idx + 1 < 16 {
-                    groups.append(String(format: "%x", (UInt16(val[idx]) << 8) | UInt16(val[idx + 1])))
-                    idx += 2
-                }
-                desc.append("\(type)=\(groups.joined(separator: ":"))")
+                let ip6 = IPv6UDPPacket.formatIPv6(val)
+                desc.append("\(type)=\(ip6)")
+                if type == 21 || type == 16386 { pcscf6.append(ip6) }
+            } else if len == 17 && type == 8 {
+                let ip6 = IPv6UDPPacket.formatIPv6(val.prefix(16))
+                desc.append("8=\(ip6)/\(val[16])")
+                inner6 = ip6
             } else {
                 desc.append("\(type)(\(len)B)=\(hex(val))")
             }
         }
-        return (inner, dns, pcscf, desc.isEmpty ? "<empty>" : desc.joined(separator: ", "))
+        return (inner, inner6, dns, pcscf, pcscf6, desc.isEmpty ? "<empty>" : desc.joined(separator: ", "))
     }
 
     private func fatalNotifyDescription(_ body: Data) -> String? {

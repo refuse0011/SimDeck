@@ -12,7 +12,9 @@ final class UserspaceESPTunnel {
     let intKeyIn: Data
     let integAlg: UInt16   // 2=HMAC-SHA1-96, 12=HMAC-SHA256-128, 13=HMAC-SHA384-192
     let innerIPv4: String
+    let innerIPv6: String
     let pcscfAddresses: [String]
+    let pcscfIPv6Addresses: [String]
     let dnsAddresses: [String]
 
     private var outboundSeq: UInt32 = 0
@@ -27,7 +29,9 @@ final class UserspaceESPTunnel {
         intKeyIn: Data,
         integAlg: UInt16 = 12,
         innerIPv4: String,
+        innerIPv6: String = "",
         pcscfAddresses: [String],
+        pcscfIPv6Addresses: [String] = [],
         dnsAddresses: [String]
     ) {
         self.initiatorSPI = initiatorSPI
@@ -38,7 +42,9 @@ final class UserspaceESPTunnel {
         self.intKeyIn = intKeyIn
         self.integAlg = integAlg
         self.innerIPv4 = innerIPv4
+        self.innerIPv6 = innerIPv6
         self.pcscfAddresses = pcscfAddresses
+        self.pcscfIPv6Addresses = pcscfIPv6Addresses
         self.dnsAddresses = dnsAddresses
     }
 
