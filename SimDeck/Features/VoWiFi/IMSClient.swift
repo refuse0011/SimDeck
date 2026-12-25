@@ -140,8 +140,10 @@ final class IMSClient: @unchecked Sendable {
     private var activeHomeDomain: String = ""
     private var activeIMPU: String = ""
     private var activeAssociatedURI: String?
+    private var activeServiceRoute: String?
     private var rpMsgRef: UInt8 = 0
     private var onIncomingSMS: (@Sendable (String, String) -> Void)?
+    private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?)] = [:]
 
     init(
         session: IKEv2Session,
@@ -361,7 +363,8 @@ final class IMSClient: @unchecked Sendable {
                 log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
                 if parsed2.statusCode == 200 {
                     let assoc = parsed2.headers["p-associated-uri"]
-                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, gm: gm)
+                    let sroute = parsed2.headers["service-route"]
+                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, gm: gm)
                     return IMSRegistrationResult(
                         statusCode: 200,
                         reason: parsed2.reason,
@@ -390,7 +393,8 @@ final class IMSClient: @unchecked Sendable {
                 log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
                 if parsed2.statusCode == 200 {
                     let assoc = parsed2.headers["p-associated-uri"]
-                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, gm: nil)
+                    let sroute = parsed2.headers["service-route"]
+                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, gm: nil)
                     return IMSRegistrationResult(
                         statusCode: 200,
                         reason: parsed2.reason,
@@ -665,6 +669,7 @@ final class IMSClient: @unchecked Sendable {
         homeDomain: String,
         impu: String,
         associatedURI: String?,
+        serviceRoute: String?,
         gm: GmIPsecParams?
     ) {
         activeLocalIP = localIP
@@ -673,6 +678,7 @@ final class IMSClient: @unchecked Sendable {
         activeHomeDomain = homeDomain
         activeIMPU = impu
         activeAssociatedURI = associatedURI
+        activeServiceRoute = serviceRoute
         activeGm = gm
     }
 
@@ -683,7 +689,7 @@ final class IMSClient: @unchecked Sendable {
         let viaPort = activeGm != nil ? clientPortS : localPort
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let prefURI = preferredIdentityURI()
-        let lines = [
+        var lines = [
             "SUBSCRIBE \(prefURI) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
             "Max-Forwards: 70",
@@ -695,15 +701,18 @@ final class IMSClient: @unchecked Sendable {
             "Expires: 3600",
             "Contact: <sip:\(identity.imsi)@\(hostToken):\(viaPort)>",
             "Accept: application/reginfo+xml",
-            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
-            "Content-Length: 0",
-            "",
-            ""
+            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)"
         ]
+        if let sr = activeServiceRoute, !sr.isEmpty {
+            lines.append("Route: \(sr)")
+        }
+        lines.append("Content-Length: 0")
+        lines.append("")
+        lines.append("")
         let sipData = Data(lines.joined(separator: "\r\n").utf8)
         do {
             try await sendSIPDatagram(sipData, label: "SIP SUBSCRIBE reg")
-            log("→ 已发送 SIP SUBSCRIBE reg")
+            log("→ 已发送 SIP SUBSCRIBE reg (\(prefURI))")
         } catch {
             log("⚠️ SUBSCRIBE reg 发送失败（忽略）：\(error.localizedDescription)")
         }
@@ -769,15 +778,26 @@ final class IMSClient: @unchecked Sendable {
     private func preferredIdentityURI() -> String {
         if let assoc = activeAssociatedURI {
             let parts = assoc.split(separator: ",")
+            var sipCandidate: String?
+            var telCandidate: String?
             for part in parts {
                 let s = part.trimmingCharacters(in: .whitespaces)
                 if let l = s.firstIndex(of: "<"), let r = s.firstIndex(of: ">"), l < r {
                     let candidate = String(s[s.index(after: l)..<r])
-                    if candidate.lowercased().hasPrefix("sip:") {
-                        return candidate
+                    let lower = candidate.lowercased()
+                    if lower.hasPrefix("sip:+") && sipCandidate == nil {
+                        sipCandidate = candidate
+                    } else if lower.hasPrefix("tel:") && telCandidate == nil {
+                        telCandidate = candidate
+                    } else if lower.hasPrefix("sip:") && sipCandidate == nil {
+                        sipCandidate = candidate
                     }
                 }
             }
+            // Prefer sip:+number, then tel:+number (Vodafone DE bars sip:IMSI@...), then any sip:
+            if let sip = sipCandidate, sip.lowercased().hasPrefix("sip:+") { return sip }
+            if let tel = telCandidate { return tel }
+            if let sip = sipCandidate { return sip }
         }
         return activeIMPU
     }
@@ -826,16 +846,50 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
+    private func reassembleIPv6IfNeeded(_ p6: (nextHeader: UInt8, payload: Data)) -> (nextHeader: UInt8, payload: Data)? {
+        guard p6.nextHeader == 44, p6.payload.count >= 8 else { return p6 }
+        let b = [UInt8](p6.payload)
+        let origNH = b[0]
+        let offField = (UInt16(b[2]) << 8) | UInt16(b[3])
+        let offset = Int(offField >> 3) * 8
+        let more = (offField & 1) != 0
+        let ident = (UInt32(b[4]) << 24) | (UInt32(b[5]) << 16) | (UInt32(b[6]) << 8) | UInt32(b[7])
+        let chunk = p6.payload.subdata(in: 8..<p6.payload.count)
+
+        var entry = ipv6FragBuffers[ident] ?? (nextHeader: origNH, parts: [:], totalLen: nil)
+        entry.parts[offset] = chunk
+        if !more {
+            entry.totalLen = offset + chunk.count
+        }
+        ipv6FragBuffers[ident] = entry
+
+        guard let totalLen = entry.totalLen else { return nil }
+        var combined = Data(count: totalLen)
+        var cursor = 0
+        while cursor < totalLen {
+            guard let part = entry.parts[cursor] else { return nil }
+            combined.replaceSubrange(cursor..<(cursor + part.count), with: part)
+            cursor += part.count
+        }
+        ipv6FragBuffers.removeValue(forKey: ident)
+        return (entry.nextHeader, combined)
+    }
+
     private func handleInboundESPPacket(_ espIn: Data) {
-        guard let decapped = try? tunnel.decapsulate(espPacket: espIn) else { return }
+        guard let decapped = try? tunnel.decapsulate(espPacket: espIn) else {
+            log("   [IMS RX] ESP 解封失败 (\(espIn.count)B)")
+            return
+        }
         let innerIP = decapped.payload
         let rawSIP: Data?
-        if activeUseIPv6, let p6 = IPv6UDPPacket.parsePacket(innerIP) {
+        if activeUseIPv6, let parsed6 = IPv6UDPPacket.parsePacket(innerIP) {
+            guard let p6 = reassembleIPv6IfNeeded(parsed6) else { return }
             if p6.nextHeader == 50, let gm = activeGm, let innerUDP = try? gm.unwrapESP(espPacket: p6.payload), innerUDP.count > 8 {
                 rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
             } else if p6.nextHeader == 17, p6.payload.count > 8 {
                 rawSIP = p6.payload.subdata(in: 8..<p6.payload.count)
             } else {
+                log("   [IMS RX] 未处理的 IPv6 nextHeader=\(p6.nextHeader) (\(p6.payload.count)B)")
                 rawSIP = nil
             }
         } else if let raw = IPv4UDPPacket.parseRawIPv4(innerIP), raw.proto == 50, let gm = activeGm,
@@ -844,6 +898,7 @@ final class IMSClient: @unchecked Sendable {
         } else if let udp = IPv4UDPPacket.parse(innerIP) {
             rawSIP = udp.payload
         } else {
+            log("   [IMS RX] 未识别的内层包 (\(innerIP.count)B, nh=\(decapped.nextHeader))")
             rawSIP = nil
         }
 
