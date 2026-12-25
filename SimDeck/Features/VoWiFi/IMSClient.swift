@@ -123,8 +123,8 @@ final class IMSClient {
     private let clientSPIC: UInt32 = UInt32.random(in: 0x10000...0xFFFF_FFFE)
     private let clientSPIS: UInt32 = UInt32.random(in: 0x10000...0xFFFF_FFFE)
 
-    private let callID = UUID().uuidString.lowercased()
-    private let fromTag = String(UUID().uuidString.prefix(8)).lowercased()
+    private var callID = UUID().uuidString.lowercased()
+    private var fromTag = String(UUID().uuidString.prefix(8)).lowercased()
     private var cseq = 1
 
     init(
@@ -169,6 +169,9 @@ final class IMSClient {
 
         var lastError: Error?
         for pcscfIP in orderedPCSCF {
+            callID = UUID().uuidString.lowercased()
+            fromTag = String(UUID().uuidString.prefix(8)).lowercased()
+            cseq = 1
             do {
                 let res = try await registerWithPCSCF(
                     localIP: localIP,
@@ -446,9 +449,15 @@ final class IMSClient {
                 guard innerUDP.count > 8, let text = String(data: innerUDP.subdata(in: 8..<innerUDP.count), encoding: .utf8) else {
                     throw IMSClientError.invalidChallenge("Gm IPv6 解包后 UDP 无效")
                 }
+                let srcP = (UInt16(innerUDP[0]) << 8) | UInt16(innerUDP[1])
+                let dstP = (UInt16(innerUDP[2]) << 8) | UInt16(innerUDP[3])
+                log("   [Gm RX] IPv6 ESP(50) :\(srcP) → :\(dstP) (\(innerUDP.count - 8)B)")
                 return text
             } else if p6.nextHeader == 17, p6.payload.count > 8,
                       let text = String(data: p6.payload.subdata(in: 8..<p6.payload.count), encoding: .utf8) {
+                let srcP = (UInt16(p6.payload[0]) << 8) | UInt16(p6.payload[1])
+                let dstP = (UInt16(p6.payload[2]) << 8) | UInt16(p6.payload[3])
+                log("   [Gm RX] IPv6 UDP(17,明文) :\(srcP) → :\(dstP) (\(p6.payload.count - 8)B)")
                 return text
             }
         }
