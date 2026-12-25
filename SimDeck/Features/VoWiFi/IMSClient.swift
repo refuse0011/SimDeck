@@ -304,7 +304,7 @@ final class IMSClient {
 
             let authHeader = "Digest " + authParts.joined(separator: ", ")
             let secServerHeader = parsed1.headers["security-server"]
-            log("   401 qop=\(qop ?? "none") secServer=\(secServerHeader ?? "<none>")")
+            log("   401 qop=\(qop ?? "none") alg=\(params["algorithm"] ?? "none") opaque=\(opaque != nil ? "yes" : "no") realm=\(realm) secServer=\(secServerHeader ?? "<none>")")
             cseq += 1
 
             if let secServerHeader, var gm = parseSecurityServer(secServerHeader, ik: ik, ck: ck) {
@@ -423,9 +423,23 @@ final class IMSClient {
             frags = IPv4UDPPacket.fragmentIPv4(rawIP, maxBytesPerFragment: 1276)
         }
         log("→ \(label) \(sipData.count)B :\(clientPortC) → \(pcscfIP):\(gm.serverPortS) (\(frags.count) 片, \(useIPv6 ? "IPv6" : "IPv4"))")
-        try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
-
-        let inboundIP = try await session.receiveESPPacket(tunnel: tunnel, label: label, timeout: 6.0)
+        var lastErr: Error?
+        var inboundIP: Data?
+        for attempt in 1...2 {
+            if attempt > 1 {
+                log("→ 重传 \(label) (第 \(attempt) 次)…")
+            }
+            try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
+            do {
+                inboundIP = try await session.receiveESPPacket(tunnel: tunnel, label: label, timeout: 3.0)
+                break
+            } catch {
+                lastErr = error
+            }
+        }
+        guard let inboundIP else {
+            throw lastErr ?? IMSClientError.invalidChallenge("\(label) 无回包")
+        }
         if useIPv6, let p6 = IPv6UDPPacket.parsePacket(inboundIP) {
             if p6.nextHeader == 50 {
                 let innerUDP = try gm.unwrapESP(espPacket: p6.payload)
@@ -463,7 +477,7 @@ final class IMSClient {
     ) -> String {
         let hostToken = useIPv6 ? "[\(localIP)]" : localIP
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
-        let lines10 = [
+        var lines = [
             "REGISTER sip:\(homeDomain) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
             "Max-Forwards: 70",
@@ -479,11 +493,6 @@ final class IMSClient {
             "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000",
             "Authorization: \(authHeader)"
         ]
-        var lines = lines10
-        if securityVerify != nil {
-            lines.append("Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, UPDATE, PRACK, SUBSCRIBE, NOTIFY")
-            lines.append("User-Agent: SimDeck-IMS/1.0")
-        }
         if let securityClient {
             lines.append("Security-Client: \(securityClient)")
         }
