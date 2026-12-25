@@ -85,6 +85,10 @@ struct VoWiFiConfigSheet: View {
                     LabeledContent("ESP", value: voWiFiManager.negotiatedESPSummary)
                         .font(.caption.monospaced())
                     Stepper("Keepalive: \(voWiFiManager.keepaliveSeconds)s", value: $voWiFiManager.keepaliveSeconds, in: 10...60, step: 5)
+                    Toggle("后台保活（切后台不掉线）", isOn: $voWiFiManager.enableBackgroundKeepAlive)
+                    Text("开启后在 VoWiFi 运行期间使用静音混音维持 UDP 隧道，不打断音乐/视频；断开 VoWiFi 后自动释放。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 if let tunnel = voWiFiManager.espTunnel {

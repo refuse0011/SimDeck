@@ -60,6 +60,13 @@ final class IKEv2Session {
     private var espBuffer: [Data] = []
     private var espWaiter: ((Data) -> Void)?
     private var incomingESPHandler: (@Sendable (Data) -> Void)?
+    private var onConnectionClosed: (@Sendable (String) -> Void)?
+
+    func setConnectionClosedHandler(_ handler: (@Sendable (String) -> Void)?) {
+        espLock.lock()
+        onConnectionClosed = handler
+        espLock.unlock()
+    }
 
     func setIncomingESPHandler(_ handler: (@Sendable (Data) -> Void)?) {
         espLock.lock()
@@ -513,6 +520,11 @@ final class IKEv2Session {
                 guard let self else { return }
                 if let recvErr {
                     self.log("   [ESP RX err] \(recvErr.localizedDescription)")
+                    self.espLock.lock()
+                    let cb = self.onConnectionClosed
+                    self.onConnectionClosed = nil
+                    self.espLock.unlock()
+                    cb?(recvErr.localizedDescription)
                     return
                 }
                 guard let data else {

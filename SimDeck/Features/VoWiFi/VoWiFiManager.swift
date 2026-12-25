@@ -14,6 +14,7 @@ final class VoWiFiManager: ObservableObject {
     @Published var customIMEI = ""
     @Published var keepaliveSeconds = 20
     @Published var useDoHBypassFakeIP = false
+    @Published var enableBackgroundKeepAlive = true
     @Published private(set) var cachedRealEPDGIP: String = ""
     @Published private(set) var isRefreshingEPDG = false
     @Published private(set) var negotiatedIKESummary = "自动协商 (AES-128/256 + SHA1/256 + MODP/ECP)"
@@ -261,7 +262,17 @@ final class VoWiFiManager: ObservableObject {
                         await ims.sendSubscribeReg()
                     }
 
-                    // Start RFC 3948 NAT-T keepalive loop (default 20s)
+                    // Start RFC 3948 NAT-T keepalive loop (default 20s) + optional background keepalive
+                    if self.enableBackgroundKeepAlive {
+                        BackgroundKeepAlive.shared.start()
+                        log("   已启用后台保活（静音音频，不打断其他 App 播放）")
+                    }
+                    session.setConnectionClosedHandler { [weak self] errMsg in
+                        Task { @MainActor [weak self] in
+                            guard let self, self.isEnabled else { return }
+                            self.handleUnexpectedDisconnect(reason: errMsg)
+                        }
+                    }
                     self.keepaliveTask?.cancel()
                     let interval = max(10, self.keepaliveSeconds)
                     log("   已启动 \(interval)s NAT-T 保活与短信监听")
@@ -333,13 +344,33 @@ final class VoWiFiManager: ObservableObject {
         }
     }
 
-    func stop() {
+    private func handleUnexpectedDisconnect(reason: String) {
         keepaliveTask?.cancel()
         keepaliveTask = nil
         activeIMSClient?.stopIncomingListener()
         activeIMSClient = nil
+        activeSession?.close()
+        activeSession = nil
+        espTunnel = nil
+        imsRegistration = nil
+        isEnabled = false
+        isRunning = false
+        activeStage = nil
+        failedStage = .tunnel
+        BackgroundKeepAlive.shared.stop()
+        statusSummary = "连接已断开：\(reason)"
+        logs.append("[\(Self.timestamp())] ⚠️ 隧道意外断开：\(reason)")
+    }
+
+    func stop() {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+        BackgroundKeepAlive.shared.stop()
+        activeIMSClient?.stopIncomingListener()
+        activeIMSClient = nil
         handshakeTask?.cancel()
         handshakeTask = nil
+        activeSession?.setConnectionClosedHandler(nil)
         activeSession?.close()
         activeSession = nil
         espTunnel = nil
