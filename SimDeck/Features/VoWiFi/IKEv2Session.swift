@@ -187,7 +187,7 @@ final class IKEv2Session {
             spiR: spiR
         )
         self.keys = derived
-        log("✅ IKE_SA_INIT 完成！SPIr=\(hex(spiR))，已完成 ECP-256 密钥派生")
+        log("✅ IKE_SA_INIT 完成！SPIr=\(hex(spiR))，已完成 DH Group \(activeDHGroup) 密钥派生")
 
         // 2. IKE_AUTH #1 (IDi + IDr + CP + SAi2 + TSi + TSr)
         let nai = identity.eapAKANAI
@@ -209,7 +209,7 @@ final class IKEv2Session {
         var authLoop = 0
         var gotEAPSuccess = false
 
-        while authLoop < 4 {
+        while authLoop < 8 {
             authLoop += 1
             for p in respPayloads where p.type == 41 {
                 if let errMsg = fatalNotifyDescription(p.body) {
@@ -247,7 +247,17 @@ final class IKEv2Session {
                 throw IKEv2SessionError.unsupportedEAP("期望 EAP-AKA (23)，实际收到 type=\(eapType)")
             }
 
-            if subtype == 1 {
+            if subtype == 5 {
+                // AKA-Identity (RFC 4187 §9.5): respond with AT_IDENTITY (type=14) containing NAI
+                log("→ 收到 EAP-AKA Identity 请求，回复 AT_IDENTITY…")
+                let idResp = buildAKAIdentityResponse(eapId: eapId, identity: nai)
+                respPayloads = try await sendEncryptedIKEAuth(
+                    conn: conn,
+                    keys: derived,
+                    inner: [(48, idResp)],
+                    label: "IKE_AUTH #\(authLoop + 1) (AKA-Identity Resp)"
+                )
+            } else if subtype == 1 {
                 // AKA-Challenge
                 log("→ 收到 EAP-AKA Challenge，正在调用 USB 卡槽 USIM AUTHENTICATE…")
                 let attrs = parseEAPAttributes(from: eap.subdata(in: 8..<eap.count))
@@ -284,6 +294,15 @@ final class IKEv2Session {
                         label: "IKE_AUTH #\(authLoop + 1) (AKA-SyncFail)"
                     )
                 }
+            } else if subtype == 12 {
+                // AKA-Notification (RFC 4187 §9.10)
+                let attrs = parseEAPAttributes(from: eap.subdata(in: 8..<eap.count))
+                let codeStr = attrs.first(where: { $0.type == 12 }).flatMap { attr -> String? in
+                    guard attr.value.count >= 2 else { return nil }
+                    let nCode = readUInt16(attr.value, at: 0)
+                    return "\(nCode)"
+                } ?? "unknown"
+                throw IKEv2SessionError.unsupportedEAP("收到 AKA-Notification (code=\(codeStr))")
             } else {
                 throw IKEv2SessionError.unsupportedEAP("未支持的 EAP-AKA subtype=\(subtype)")
             }
@@ -567,6 +586,27 @@ final class IKEv2Session {
             0x00, 0x00, 0x00, 0x00,
             0xFF, 0xFF, 0xFF, 0xFF
         ])
+    }
+
+    private func buildAKAIdentityResponse(eapId: UInt8, identity: String) -> Data {
+        let idBytes = Data(identity.utf8)
+        // AT_IDENTITY (type=14): type(1), lenInWords(1), actualIdLen(2), idBytes, zero pad to 4B boundary
+        let paddedBodyLen = ((2 + idBytes.count + 3) / 4) * 4
+        let totalAttrLen = 2 + paddedBodyLen
+        var attr = Data([14, UInt8(totalAttrLen / 4)])
+        attr.append(contentsOf: [UInt8((idBytes.count >> 8) & 0xFF), UInt8(idBytes.count & 0xFF)])
+        attr.append(idBytes)
+        let padCount = paddedBodyLen - (2 + idBytes.count)
+        if padCount > 0 { attr.append(Data(repeating: 0, count: padCount)) }
+
+        let totalLen = 8 + attr.count
+        var eap = Data([
+            2, eapId,
+            UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+            23, 5, 0, 0 // EAP-AKA, AKA-Identity
+        ])
+        eap.append(attr)
+        return eap
     }
 
     private func buildAKAChallengeResponse(eapId: UInt8, res: Data, kAut: Data) -> Data {
