@@ -26,6 +26,7 @@ struct USIMIdentity: Equatable {
     let imsi: String
     let mcc: String
     let mnc: String
+    var smsc: String = ""
 
     var plmn: String { "\(mcc)\(mnc)" }
 

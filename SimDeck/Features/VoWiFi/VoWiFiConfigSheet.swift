@@ -67,6 +67,12 @@ struct VoWiFiConfigSheet: View {
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
                     }
+                    LabeledContent("SMSC") {
+                        TextField(identity.flatMap { $0.smsc.isEmpty ? nil : $0.smsc } ?? "自动读取卡内/预设", text: $voWiFiManager.customSMSC)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.phonePad)
+                            .font(.caption.monospaced())
+                    }
                     LabeledContent("IP", value: "ipv4")
                     LabeledContent("IPsec", value: "on")
                     if let identity {

@@ -893,6 +893,64 @@ final class USBSmartCardReaderManager: ObservableObject {
         guard digits.count >= 6 else { return nil }
         let mcc = String(digits.prefix(3))
         let mnc = String(digits.dropFirst(3).prefix(2))
-        return USIMIdentity(imsi: digits, mcc: mcc, mnc: mnc)
+        let smsc = (try? await readSMSC(card: card)) ?? ""
+        return USIMIdentity(imsi: digits, mcc: mcc, mnc: mnc, smsc: smsc)
+    }
+
+    /// Reads the default SMSC address from USIM EF_SMSP (6F42, record 1) per 3GPP TS 31.102 §4.2.28.
+    private static func readSMSC(card: TKSmartCard) async throws -> String {
+        let sel = try await transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x00, p2: 0x04, data: Data([0x6F, 0x42]), le: nil)
+        guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else { return "" }
+
+        // Try to parse record length from FCP tag 0x82 inside 0x62
+        var recordLen = 0
+        if sel.data.count >= 6 {
+            let b = [UInt8](sel.data)
+            var i = 0
+            while i + 2 < b.count {
+                if b[i] == 0x82 {
+                    let l = Int(b[i + 1])
+                    if l >= 4 && i + 2 + l <= b.count {
+                        recordLen = (Int(b[i + 4]) << 8) | Int(b[i + 5])
+                    }
+                    break
+                }
+                i += 1
+            }
+        }
+        let tryLens: [UInt8] = recordLen >= 28 && recordLen <= 255
+            ? [UInt8(recordLen)]
+            : [0x28, 0x20, 0x1C]
+
+        var rec = Data()
+        for le in tryLens {
+            let r = try await transmit(card: card, cla: 0x00, ins: 0xB2, p1: 0x01, p2: 0x04, data: nil, le: Int(le))
+            if r.sw == 0x9000, r.data.count >= 28 {
+                rec = r.data
+                break
+            }
+        }
+        guard rec.count >= 28 else { return "" }
+
+        let b = [UInt8](rec)
+        let base = b.count - 28
+        let paramIndicators = b[base]
+        // Bit 2 (0x02) == 0 means TP-Service Centre Address is present
+        guard (paramIndicators & 0x02) == 0 else { return "" }
+        let scStart = base + 13
+        guard scStart + 2 <= b.count else { return "" }
+        let scLen = Int(b[scStart])
+        guard scLen >= 2 && scLen <= 11 && scStart + 1 + scLen <= b.count else { return "" }
+        let toa = b[scStart + 1]
+        var num = ""
+        for i in (scStart + 2)..<(scStart + 1 + scLen) {
+            let low = b[i] & 0x0F
+            let high = (b[i] >> 4) & 0x0F
+            if low <= 9 { num.append(String(low)) }
+            if high <= 9 { num.append(String(high)) }
+        }
+        guard !num.isEmpty else { return "" }
+        let isIntl = ((toa >> 4) & 0x07) == 0x01
+        return isIntl ? "+\(num)" : num
     }
 }

@@ -114,6 +114,7 @@ final class IMSClient: @unchecked Sendable {
     private let identity: USIMIdentity
     private let homeDomainOverride: String?
     private let customIMEI: String?
+    private let customSMSC: String?
     private let usimAuth: USIMAuthProvider
     private let log: LogHandler
 
@@ -153,6 +154,7 @@ final class IMSClient: @unchecked Sendable {
         identity: USIMIdentity,
         homeDomainOverride: String? = nil,
         customIMEI: String? = nil,
+        customSMSC: String? = nil,
         usimAuth: @escaping USIMAuthProvider,
         log: @escaping LogHandler
     ) {
@@ -161,6 +163,7 @@ final class IMSClient: @unchecked Sendable {
         self.identity = identity
         self.homeDomainOverride = homeDomainOverride
         self.customIMEI = customIMEI
+        self.customSMSC = customSMSC
         self.usimAuth = usimAuth
         self.log = log
     }
@@ -752,7 +755,19 @@ final class IMSClient: @unchecked Sendable {
         }
 
         rpMsgRef &+= 1
-        let smsc = SMSPDU.presetSMSC(for: identity.plmn)
+        let overrideSMSC = customSMSC?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let smscSource: String
+        let smsc: String
+        if !overrideSMSC.isEmpty {
+            smsc = overrideSMSC
+            smscSource = "手动"
+        } else if !identity.smsc.isEmpty {
+            smsc = identity.smsc
+            smscSource = "卡内EF_SMSP"
+        } else {
+            smsc = SMSPDU.presetSMSC(for: identity.plmn)
+            smscSource = smsc.isEmpty ? "默认" : "预设"
+        }
         let tpdu = SMSPDU.encodeSubmit(destination: cleanDest, text: text, msgRef: rpMsgRef)
         let rpData = SMSPDU.buildRPDataMS2Net(msgRef: rpMsgRef, tpdu: tpdu, smsc: smsc)
 
@@ -789,7 +804,7 @@ final class IMSClient: @unchecked Sendable {
         var packet = Data(headerLines.joined(separator: "\r\n").utf8)
         packet.append(rpData)
 
-        log("→ 发送 SMS over IP 至 \(cleanDest) (\(text.count) 字, SMSC=\(smsc.isEmpty ? "默认" : smsc), RP-DATA \(rpData.count)B)")
+        log("→ 发送 SMS over IP 至 \(cleanDest) (\(text.count) 字, SMSC=\(smsc.isEmpty ? "默认" : smsc) [\(smscSource)], RP-DATA \(rpData.count)B)")
         try await sendSIPDatagram(packet, label: "SIP MESSAGE (SMS)")
     }
 

@@ -12,6 +12,7 @@ final class VoWiFiManager: ObservableObject {
     @Published var customPCSCFOverride = ""
     @Published var customAPN = "ims"
     @Published var customIMEI = ""
+    @Published var customSMSC = ""
     @Published var keepaliveSeconds = 20
     @Published var useDoHBypassFakeIP = false
     @Published var enableBackgroundKeepAlive = true
@@ -108,6 +109,11 @@ final class VoWiFiManager: ObservableObject {
         let targetHost = effectiveEPDGHost(for: identity)
         statusSummary = "正在解析 ePDG: \(targetHost)…"
         log("IMSI: \(maskIMSI(identity.imsi))  PLMN: \(identity.plmn)")
+        if !identity.smsc.isEmpty {
+            log("卡内 SMSC (EF_SMSP): \(identity.smsc)")
+        } else {
+            log("卡内 SMSC (EF_SMSP): 未读到，将使用预设/手动配置")
+        }
         log("NAI: \(identity.eapAKANAI)")
         log("1/4 DNS 解析 \(targetHost)…")
 
@@ -229,6 +235,7 @@ final class VoWiFiManager: ObservableObject {
                     identity: identity,
                     homeDomainOverride: customIMSDomain,
                     customIMEI: customIMEI,
+                    customSMSC: customSMSC,
                     usimAuth: usimAuth,
                     log: log
                 )
