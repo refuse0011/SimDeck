@@ -84,10 +84,7 @@ struct ReaderView: View {
                 bleReader.ensureInitialized()
             }
             .sheet(isPresented: $showingScanner) {
-                QRScannerSheet { code in
-                    lastScannedRaw = code
-                    parsedLPA = LPAActivationCode.parse(code)
-                }
+                DownloadESIMSheet(usbReader: usbReader)
             }
             .alert("修改 Profile 昵称", isPresented: Binding(
                 get: { renamingProfile != nil },

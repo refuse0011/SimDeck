@@ -1,5 +1,6 @@
 import Foundation
 import CryptoTokenKit
+import CryptoKit
 
 struct SmartCardSlotItem: Identifiable, Hashable {
     var id: String { name }
@@ -14,6 +15,8 @@ enum EUICCError: LocalizedError {
     case apduError(UInt16)
     case selectISDRFailed(UInt16)
     case es10Error(String)
+    case confirmationCodeRequired
+    case downloadFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -31,6 +34,10 @@ enum EUICCError: LocalizedError {
             return String(format: "未找到 eUICC ISD-R 应用（SW=0x%04X），可能为普通实体 SIM 卡", sw)
         case .es10Error(let msg):
             return "eUICC 操作失败：\(msg)"
+        case .confirmationCodeRequired:
+            return "该 eSIM 需要填写确认码（Confirmation Code）"
+        case .downloadFailed(let msg):
+            return "下载写入失败：\(msg)"
         }
     }
 }
@@ -48,6 +55,12 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var statusMessage: String = "请插入 USB 读卡器"
     @Published private(set) var lastError: String?
     @Published private(set) var debugLogs: [String] = []
+    @Published private(set) var isDownloading = false
+    @Published private(set) var downloadLogs: [String] = []
+    @Published private(set) var downloadError: String?
+    @Published private(set) var downloadSuccess = false
+
+    private let es9Client = ES9Client()
 
     private static let isdrAID = Data([
         0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF,
@@ -388,6 +401,215 @@ final class USBSmartCardReaderManager: ObservableObject {
             lastError = error.localizedDescription
             statusMessage = error.localizedDescription
         }
+    }
+
+    // MARK: - ES10b + ES9+ Profile Download
+
+    func resetDownloadState() {
+        downloadLogs = []
+        downloadError = nil
+        downloadSuccess = false
+    }
+
+    func downloadProfile(lpa: LPAActivationCode, confirmationCode: String? = nil) async {
+        guard let slotName = connectedSlotName ?? slots.first?.name else {
+            downloadError = "未检测到 USB 读卡器，请先插入读卡器并读取卡片。"
+            return
+        }
+        guard !isBusy, !isDownloading else { return }
+
+        isDownloading = true
+        downloadError = nil
+        downloadSuccess = false
+        downloadLogs = []
+
+        func appendLog(_ line: String) {
+            self.downloadLogs.append(line)
+            self.debugLogs.append("[DL] \(line)")
+        }
+
+        do {
+            appendLog("目标 SM-DP+: \(lpa.smdpAddress)")
+            let slot: TKSmartCardSlot = try await withCheckedThrowingContinuation { cont in
+                guard let manager = slotManager ?? TKSmartCardSlotManager.default else {
+                    cont.resume(throwing: EUICCError.noEntitlement)
+                    return
+                }
+                manager.getSlot(withName: slotName) { s in
+                    if let s { cont.resume(returning: s) }
+                    else { cont.resume(throwing: EUICCError.slotUnavailable) }
+                }
+            }
+            guard let card = slot.makeSmartCard() else {
+                throw EUICCError.noCardInserted
+            }
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                card.beginSession { ok, err in
+                    if ok { cont.resume() }
+                    else { cont.resume(throwing: EUICCError.sessionFailed(err?.localizedDescription ?? "未知错误")) }
+                }
+            }
+            defer { card.endSession() }
+
+            var stepLogs: [String] = []
+
+            // 1. Select ISD-R
+            let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: 0)
+            guard sel.sw == 0x9000 else {
+                throw EUICCError.selectISDRFailed(sel.sw)
+            }
+
+            // 2. GetEUICCChallenge (BF2E 00)
+            appendLog("1/7 获取 eUICC Challenge…")
+            let chalResp = try await Self.sendES10(card: card, payload: BERTLV.encode(tag: 0xBF2E, value: Data()), label: "Challenge", logs: &stepLogs)
+            guard let challenge = BERTLV.parse(chalResp).first(where: { $0.tag == 0xBF2E })?.first(tag: 0x80)?.value else {
+                throw EUICCError.downloadFailed("无法解析 eUICCChallenge")
+            }
+
+            // 3. GetEUICCInfo1 (BF20 00)
+            appendLog("2/7 获取 eUICCInfo1…")
+            let info1Resp = try await Self.sendES10(card: card, payload: BERTLV.encode(tag: 0xBF20, value: Data()), label: "Info1", logs: &stepLogs)
+            guard !info1Resp.isEmpty else {
+                throw EUICCError.downloadFailed("eUICCInfo1 返回为空")
+            }
+
+            // 4. ES9+ initiateAuthentication
+            appendLog("3/7 连接 SM-DP+ initiateAuthentication…")
+            let initAuth = try await es9Client.initiateAuthentication(
+                smdpHost: lpa.smdpAddress,
+                euiccChallenge: challenge,
+                euiccInfo1: info1Resp
+            )
+            appendLog("   txId: \(initAuth.transactionId)")
+
+            // 5. ES10b AuthenticateServer (BF38)
+            appendLog("4/7 卡片认证 AuthenticateServer…")
+            let tac = Data([0x35, 0x20, 0x82, 0x10]) // Standard generic 8-digit TAC in BCD
+            let deviceInfo = BERTLV.encode(
+                tag: 0xA1,
+                children: [
+                    BERTLV.encode(tag: 0x80, value: tac),
+                    BERTLV.encode(tag: 0xA1, value: Data())
+                ]
+            )
+            let commonAuth = BERTLV.encode(
+                tag: 0xA0,
+                children: [
+                    BERTLV.encode(tag: 0x80, value: Data(lpa.matchingID.utf8)),
+                    deviceInfo
+                ]
+            )
+            let ctxParams1 = BERTLV.encode(tag: 0xA0, value: commonAuth)
+            let authServerCmd = BERTLV.encode(
+                tag: 0xBF38,
+                children: [
+                    initAuth.serverSigned1,
+                    initAuth.serverSignature1,
+                    initAuth.euiccCiPKIdToBeUsed,
+                    initAuth.serverCertificate,
+                    ctxParams1
+                ]
+            )
+            let authServerResp = try await Self.sendES10(card: card, payload: authServerCmd, label: "AuthSrv", logs: &stepLogs)
+            if let errNode = BERTLV.parse(authServerResp).first(where: { $0.tag == 0xBF38 })?.first(tag: 0xA1) {
+                throw EUICCError.downloadFailed("AuthenticateServer 失败：\(Self.hexPreview(errNode.value))")
+            }
+
+            // 6. ES9+ authenticateClient
+            appendLog("5/7 SM-DP+ authenticateClient…")
+            let authClient = try await es9Client.authenticateClient(
+                smdpHost: lpa.smdpAddress,
+                transactionId: initAuth.transactionId,
+                authenticateServerResponse: authServerResp
+            )
+
+            // Parse smdpSigned2 for transactionId & ccRequiredFlag (tag 82)
+            let smdpSigned2Nodes = BERTLV.parse(authClient.smdpSigned2)
+            let signed2Root = smdpSigned2Nodes.first(where: { $0.tag == 0x30 }) ?? smdpSigned2Nodes.first
+            let ccRequired = (signed2Root?.first(tag: 0x82)?.value.first ?? 0) != 0
+            let txBytes = signed2Root?.first(tag: 0x80)?.value ?? Self.hexToData(authClient.transactionId)
+
+            var prepareChildren: [Data] = [
+                authClient.smdpSigned2,
+                authClient.smdpSignature2
+            ]
+            if ccRequired {
+                let cc = (confirmationCode ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cc.isEmpty else {
+                    throw EUICCError.confirmationCodeRequired
+                }
+                let ccHash = Data(SHA256.hash(data: Data(cc.utf8)))
+                var combined = Data()
+                combined.append(ccHash)
+                combined.append(txBytes)
+                let finalHash = Data(SHA256.hash(data: combined))
+                prepareChildren.append(BERTLV.encode(tag: 0x04, value: finalHash))
+                appendLog("   已计算确认码哈希")
+            }
+            prepareChildren.append(authClient.smdpCertificate)
+
+            // 7. ES10b PrepareDownload (BF21)
+            appendLog("6/7 卡片准备下载 PrepareDownload…")
+            let prepCmd = BERTLV.encode(tag: 0xBF21, children: prepareChildren)
+            let prepResp = try await Self.sendES10(card: card, payload: prepCmd, label: "PrepDL", logs: &stepLogs)
+            if let errNode = BERTLV.parse(prepResp).first(where: { $0.tag == 0xBF21 })?.first(tag: 0xA1) {
+                throw EUICCError.downloadFailed("PrepareDownload 失败：\(Self.hexPreview(errNode.value))")
+            }
+
+            // 8. ES9+ getBoundProfilePackage
+            appendLog("   从 SM-DP+ 拉取 Profile 数据包…")
+            let bppResp = try await es9Client.getBoundProfilePackage(
+                smdpHost: lpa.smdpAddress,
+                transactionId: authClient.transactionId,
+                prepareDownloadResponse: prepResp
+            )
+            appendLog("   BPP 大小: \(bppResp.boundProfilePackage.count) bytes")
+
+            // 9. ES10b LoadBoundProfilePackage (BF36)
+            appendLog("7/7 写入 Profile 到 eSIM 芯片（请勿拔出读卡器）…")
+            let loadResp = try await Self.sendES10(
+                card: card,
+                payload: bppResp.boundProfilePackage,
+                label: "LoadBPP",
+                logs: &stepLogs
+            )
+
+            // Inspect ProfileInstallationResult (BF37) -> finalResult (A2) -> successResult (A0) / errorResult (A1)
+            let resNodes = BERTLV.parse(loadResp)
+            if let bf37 = resNodes.first(where: { $0.tag == 0xBF37 }),
+               let finalRes = bf37.first(tag: 0xA2) {
+                if finalRes.first(tag: 0xA0) != nil {
+                    appendLog("✅ 下载并写入成功！")
+                } else if let errRes = finalRes.first(tag: 0xA1) {
+                    throw EUICCError.downloadFailed("卡片安装报错：\(Self.hexPreview(errRes.value))")
+                }
+            } else {
+                appendLog("写入完成（len=\(loadResp.count)）")
+            }
+
+            self.debugLogs.append(contentsOf: stepLogs)
+            self.downloadSuccess = true
+            self.isDownloading = false
+            await readCard(slotName: slotName)
+        } catch {
+            appendLog("❌ \(error.localizedDescription)")
+            self.downloadError = error.localizedDescription
+            self.isDownloading = false
+        }
+    }
+
+    private static func hexToData(_ hex: String) -> Data {
+        let cleaned = hex.replacingOccurrences(of: " ", with: "")
+        var data = Data()
+        var idx = cleaned.startIndex
+        while idx < cleaned.endIndex {
+            let next = cleaned.index(idx, offsetBy: 2, limitedBy: cleaned.endIndex) ?? cleaned.endIndex
+            if let byte = UInt8(cleaned[idx..<next], radix: 16) {
+                data.append(byte)
+            }
+            idx = next
+        }
+        return data
     }
 
     // MARK: - Session & APDU helpers
