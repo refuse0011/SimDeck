@@ -12,6 +12,7 @@ struct ReaderView: View {
     @State private var renameText = ""
     @State private var deletingProfile: EUICCProfile?
     @State private var showAdvancedBLE = false
+    @State private var showDebugLog = false
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 14)
@@ -37,6 +38,10 @@ struct ReaderView: View {
 
                     if parsedLPA != nil || !lastScannedRaw.isEmpty {
                         scannedLPACard
+                    }
+
+                    if !usbReader.debugLogs.isEmpty {
+                        debugLogSection
                     }
 
                     bleSection
@@ -409,6 +414,24 @@ struct ReaderView: View {
                     .font(.caption.monospaced())
                     .textSelection(.enabled)
             }
+        }
+        .padding(14)
+        .background(Color(.secondarySystemGroupedBackground))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    private var debugLogSection: some View {
+        DisclosureGroup("APDU 诊断日志（\(usbReader.debugLogs.count)）", isExpanded: $showDebugLog) {
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(usbReader.debugLogs.enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+            }
+            .padding(.top, 6)
         }
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground))

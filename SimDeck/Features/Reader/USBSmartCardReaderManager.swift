@@ -47,6 +47,7 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var fallbackICCID: String?
     @Published private(set) var statusMessage: String = "请插入 USB 读卡器"
     @Published private(set) var lastError: String?
+    @Published private(set) var debugLogs: [String] = []
 
     private static let isdrAID = Data([
         0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF,
@@ -130,6 +131,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         defer { isBusy = false }
 
         do {
+            var logs: [String] = []
             let result = try await withCardSession(slotName: slotName) { card, atr in
                 var info = EUICCInfo()
                 var fallbackICCID: String? = nil
@@ -137,31 +139,42 @@ final class USBSmartCardReaderManager: ObservableObject {
                 // 1. Optional: read active PLMN from USIM EF_IMSI
                 if let plmn = try? await Self.readActivePLMN(card: card) {
                     info.activePLMN = plmn
+                    logs.append("PLMN: \(plmn)")
                 }
 
                 // 2. Optional: fallback EF_ICCID
                 fallbackICCID = try? await Self.readEFICCID(card: card)
+                if let fallbackICCID {
+                    logs.append("EF_ICCID: \(fallbackICCID)")
+                }
 
-                // 3. Select ISD-R for SGP.22 ES10 operations
+                // 3. Select ISD-R for SGP.22 ES10 operations (try P2=00, then P2=04)
                 let selectResp = try await Self.transmit(
-                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil
+                    card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: 0
                 )
+                logs.append(String(format: "SELECT ISD-R: SW=%04X len=%d", selectResp.sw, selectResp.data.count))
                 guard selectResp.sw == 0x9000 else {
                     throw EUICCError.selectISDRFailed(selectResp.sw)
                 }
 
                 // 4. GetEuiccData (EID: BF3E 03 5C 01 5A)
                 let eidCmd = BERTLV.encode(tag: 0xBF3E, value: BERTLV.encode(tag: 0x5C, value: Data([0x5A])))
-                if let eidResp = try? await Self.sendES10(card: card, payload: eidCmd) {
+                do {
+                    let eidResp = try await Self.sendES10(card: card, payload: eidCmd, label: "EID", logs: &logs)
                     let nodes = BERTLV.parse(eidResp)
                     if let eidData = nodes.first(where: { $0.tag == 0xBF3E })?.deepFirst(tag: 0x5A)?.value {
                         info.eid = EUICCHelper.decodeHex(eidData)
+                    } else if !eidResp.isEmpty {
+                        logs.append("EID parse miss: \(Self.hexPreview(eidResp))")
                     }
+                } catch {
+                    logs.append("EID err: \(error.localizedDescription)")
                 }
 
                 // 5. GetEUICCInfo2 (BF22 00) -> extCardResource (tag 82)
                 let info2Cmd = BERTLV.encode(tag: 0xBF22, value: Data())
-                if let info2Resp = try? await Self.sendES10(card: card, payload: info2Cmd) {
+                do {
+                    let info2Resp = try await Self.sendES10(card: card, payload: info2Cmd, label: "Info2", logs: &logs)
                     let nodes = BERTLV.parse(info2Resp)
                     if let extBytes = nodes.first(where: { $0.tag == 0xBF22 })?.first(tag: 0x82)?.value {
                         let extNodes = BERTLV.parse(extBytes)
@@ -171,17 +184,25 @@ final class USBSmartCardReaderManager: ObservableObject {
                         if let freeV = extNodes.first(where: { $0.tag == 0x83 })?.value {
                             info.freeVolatileBytes = BERTLV.parseUnsignedInt(freeV)
                         }
+                    } else if !info2Resp.isEmpty {
+                        logs.append("Info2 parse miss: \(Self.hexPreview(info2Resp))")
                     }
+                } catch {
+                    logs.append("Info2 err: \(error.localizedDescription)")
                 }
 
                 // 6. GetProfilesInfo (BF2D 00)
                 let listCmd = BERTLV.encode(tag: 0xBF2D, value: Data())
-                let listResp = try await Self.sendES10(card: card, payload: listCmd)
+                let listResp = try await Self.sendES10(card: card, payload: listCmd, label: "Profiles", logs: &logs)
                 let parsedProfiles = Self.parseProfilesInfo(listResp)
+                if parsedProfiles.isEmpty {
+                    logs.append("Profiles raw(\(listResp.count)B): \(Self.hexPreview(listResp))")
+                }
 
                 return (atr, info, parsedProfiles, fallbackICCID)
             }
 
+            self.debugLogs = logs
             self.connectedSlotName = slotName
             self.atrHex = result.0
             self.euiccInfo = result.1
@@ -404,6 +425,16 @@ final class USBSmartCardReaderManager: ObservableObject {
     }
 
     private static func sendES10(card: TKSmartCard, payload: Data) async throws -> Data {
+        var dummyLogs: [String] = []
+        return try await sendES10(card: card, payload: payload, label: "ES10", logs: &dummyLogs)
+    }
+
+    private static func sendES10(
+        card: TKSmartCard,
+        payload: Data,
+        label: String,
+        logs: inout [String]
+    ) async throws -> Data {
         let maxChunk = 200
         var offset = 0
         var seq: UInt8 = 0
@@ -415,19 +446,26 @@ final class USBSmartCardReaderManager: ObservableObject {
             let isLast = end >= payload.count
             let p1: UInt8 = isLast ? 0x91 : 0x11
 
-            let resp = try await transmit(
-                card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
+            // Use Case 4 (le: 0 -> Le=0x00) first so readers return the response bytes / 61XX
+            var resp = try await transmit(
+                card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: 0
             )
+            // Fallback: some readers reject Le on STORE DATA (6700/6985/6F00) -> retry Case 3 (le: nil)
+            if resp.sw == 0x6700 || resp.sw == 0x6985 || resp.sw == 0x6E00 {
+                resp = try await transmit(
+                    card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
+                )
+            }
+            logs.append(String(format: "%@[%d]: SW=%04X len=%d", label, seq, resp.sw, resp.data.count))
             response.append(resp.data)
 
             if resp.sw == 0x6310 {
-                // Multi-block response continuation
                 var moreSeq: UInt8 = 0
                 var currentSW = resp.sw
                 while currentSW == 0x6310 && moreSeq < 64 {
                     moreSeq &+= 1
                     let contResp = try await transmit(
-                        card: card, cla: 0x80, ins: 0xE2, p1: 0x91, p2: moreSeq, data: Data(), le: nil
+                        card: card, cla: 0x80, ins: 0xE2, p1: 0x91, p2: moreSeq, data: nil, le: 0
                     )
                     response.append(contResp.data)
                     currentSW = contResp.sw
@@ -444,6 +482,13 @@ final class USBSmartCardReaderManager: ObservableObject {
         } while offset < payload.count
 
         return response
+    }
+
+    private static func hexPreview(_ data: Data, maxBytes: Int = 40) -> String {
+        guard !data.isEmpty else { return "<empty>" }
+        let slice = data.prefix(maxBytes)
+        let hex = slice.map { String(format: "%02X", $0) }.joined(separator: " ")
+        return data.count > maxBytes ? "\(hex) …" : hex
     }
 
     private static func parseProfilesInfo(_ data: Data) -> [EUICCProfile] {
