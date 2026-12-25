@@ -56,6 +56,45 @@ struct EPDGResolveResult {
 }
 
 enum EPDGResolver {
+    static func isFakeIP(_ ip: String) -> Bool {
+        ip.hasPrefix("198.18.") || ip.hasPrefix("198.19.") || ip.contains("c612:") || ip.contains("c613:")
+    }
+
+    /// Resolves real IPv4 addresses via DNS-over-HTTPS (Cloudflare / Google) to bypass system Fake-IP.
+    static func resolveRealViaDoH(host: String) async throws -> [String] {
+        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanHost.isEmpty else { return [] }
+
+        let endpoints = [
+            "https://1.1.1.1/dns-query?name=\(cleanHost)&type=A",
+            "https://dns.google/resolve?name=\(cleanHost)&type=A"
+        ]
+
+        for urlStr in endpoints {
+            guard let url = URL(string: urlStr) else { continue }
+            var req = URLRequest(url: url, timeoutInterval: 5)
+            req.setValue("application/dns-json", forHTTPHeaderField: "Accept")
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                      let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let answers = json["Answer"] as? [[String: Any]] else {
+                    continue
+                }
+                let ips = answers.compactMap { ans -> String? in
+                    guard (ans["type"] as? Int) == 1, let ip = ans["data"] as? String else { return nil }
+                    return isFakeIP(ip) ? nil : ip
+                }
+                if !ips.isEmpty {
+                    return Array(NSOrderedSet(array: ips)) as? [String] ?? ips
+                }
+            } catch {
+                continue
+            }
+        }
+        return []
+    }
+
     static func resolve(host: String) async throws -> EPDGResolveResult {
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty else {

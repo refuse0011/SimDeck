@@ -85,6 +85,13 @@ struct ReaderView: View {
             .onAppear {
                 usbReader.startMonitoring()
                 bleReader.ensureInitialized()
+                voWiFiManager.loadCachedRealEPDGIP(for: usbReader.usimIdentity)
+            }
+            .onChange(of: usbReader.usimIdentity) { _, newIdentity in
+                voWiFiManager.loadCachedRealEPDGIP(for: newIdentity)
+                if let newIdentity {
+                    Task { await voWiFiManager.refreshRealEPDGIP(for: newIdentity) }
+                }
             }
             .sheet(isPresented: $showingScanner) {
                 DownloadESIMSheet(usbReader: usbReader)

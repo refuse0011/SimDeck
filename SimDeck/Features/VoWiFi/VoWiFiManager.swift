@@ -13,6 +13,8 @@ final class VoWiFiManager: ObservableObject {
     @Published var customAPN = "ims"
     @Published var customIMEI = ""
     @Published var keepaliveSeconds = 20
+    @Published private(set) var cachedRealEPDGIP: String = ""
+    @Published private(set) var isRefreshingEPDG = false
     @Published private(set) var negotiatedIKESummary = "自动协商 (AES-128/256 + SHA1/256 + MODP/ECP)"
     @Published private(set) var negotiatedESPSummary = "自动协商 (AES-128/256 + SHA1/256)"
     @Published private(set) var resolvedResult: EPDGResolveResult?
@@ -37,6 +39,25 @@ final class VoWiFiManager: ObservableObject {
         } else {
             stop()
         }
+    }
+
+    func refreshRealEPDGIP(for identity: USIMIdentity?) async {
+        guard let identity, !isRefreshingEPDG else { return }
+        isRefreshingEPDG = true
+        defer { isRefreshingEPDG = false }
+        let host = identity.defaultEPDGHost
+        if let ips = try? await EPDGResolver.resolveRealViaDoH(host: host), let first = ips.first {
+            cachedRealEPDGIP = first
+            UserDefaults.standard.set(first, forKey: "simdeck.real_epdg.\(identity.plmn)")
+            logs.append("[\(Self.timestamp())] ✅ DoH 获取真实 ePDG IP (\(identity.plmn)): \(ips.joined(separator: ", "))")
+        } else {
+            logs.append("[\(Self.timestamp())] ⚠️ DoH 未能获取 \(host) 的真实 IP")
+        }
+    }
+
+    func loadCachedRealEPDGIP(for identity: USIMIdentity?) {
+        guard let identity else { cachedRealEPDGIP = ""; return }
+        cachedRealEPDGIP = UserDefaults.standard.string(forKey: "simdeck.real_epdg.\(identity.plmn)") ?? ""
     }
 
     func effectiveEPDGHost(for identity: USIMIdentity?) -> String {
@@ -98,7 +119,7 @@ final class VoWiFiManager: ObservableObject {
             return
         }
 
-        guard let primaryIP = resolved.primaryAddress else {
+        guard var primaryIP = resolved.primaryAddress else {
             failedStage = .ike
             activeStage = nil
             isEnabled = false
@@ -106,8 +127,20 @@ final class VoWiFiManager: ObservableObject {
             return
         }
 
-        if primaryIP.hasPrefix("198.18.") || primaryIP.hasPrefix("198.19.") {
-            log("⚠️ 检测到 Fake-IP (\(primaryIP))，当前系统可能开启了代理/VPN，建议将 *.pub.3gppnetwork.org 设为直连或关闭 Fake-IP 后重试如遇异常。")
+        if EPDGResolver.isFakeIP(primaryIP) && customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            log("ℹ️ 检测到 Fake-IP (\(primaryIP))，自动通过 DoH 查询真实 ePDG IP…")
+            if let realIPs = try? await EPDGResolver.resolveRealViaDoH(host: targetHost), let firstReal = realIPs.first {
+                cachedRealEPDGIP = firstReal
+                UserDefaults.standard.set(firstReal, forKey: "simdeck.real_epdg.\(identity.plmn)")
+                log("✅ DoH 真实 ePDG IP: \(realIPs.joined(separator: ", "))")
+                primaryIP = firstReal
+            } else if let cached = UserDefaults.standard.string(forKey: "simdeck.real_epdg.\(identity.plmn)"), !cached.isEmpty {
+                cachedRealEPDGIP = cached
+                log("ℹ️ DoH 无响应，使用缓存的真实 ePDG IP: \(cached)")
+                primaryIP = cached
+            } else {
+                log("⚠️ DoH 未获取到真实 IP，继续尝试 \(primaryIP)")
+            }
         }
 
         // Stages 2-4: Real IKEv2 (ECP-256) + USIM EAP-AKA (00 88 00 81) + ESP Tunnel

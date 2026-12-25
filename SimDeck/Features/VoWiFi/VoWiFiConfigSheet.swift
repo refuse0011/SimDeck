@@ -40,6 +40,24 @@ struct VoWiFiConfigSheet: View {
                             .autocorrectionDisabled()
                             .font(.caption.monospaced())
                     }
+                    HStack {
+                        Text("真实 ePDG IP (DoH)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        if voWiFiManager.isRefreshingEPDG {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Text(voWiFiManager.cachedRealEPDGIP.isEmpty ? "未获取" : voWiFiManager.cachedRealEPDGIP)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                            Button("更新") {
+                                Task { await voWiFiManager.refreshRealEPDGIP(for: identity) }
+                            }
+                            .font(.caption)
+                            .disabled(identity == nil)
+                        }
+                    }
                     LabeledContent("P-CSCF") {
                         TextField("留空自动获取", text: $voWiFiManager.customPCSCFOverride)
                             .multilineTextAlignment(.trailing)
