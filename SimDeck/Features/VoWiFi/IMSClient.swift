@@ -744,14 +744,15 @@ final class IMSClient: @unchecked Sendable {
         }
 
         rpMsgRef &+= 1
+        let smsc = SMSPDU.presetSMSC(for: identity.plmn)
         let tpdu = SMSPDU.encodeSubmit(destination: cleanDest, text: text, msgRef: rpMsgRef)
-        let rpData = SMSPDU.buildRPDataMS2Net(msgRef: rpMsgRef, tpdu: tpdu)
+        let rpData = SMSPDU.buildRPDataMS2Net(msgRef: rpMsgRef, tpdu: tpdu, smsc: smsc)
 
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
         let viaPort = activeGm != nil ? clientPortS : localPort
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let prefURI = preferredIdentityURI()
-        let reqURI = "sip:\(activeHomeDomain)"
+        let reqURI = smsc.isEmpty ? "sip:\(activeHomeDomain)" : "sip:\(smsc)@\(activeHomeDomain);user=phone"
 
         let headerLines = [
             "MESSAGE \(reqURI) SIP/2.0",
@@ -772,7 +773,7 @@ final class IMSClient: @unchecked Sendable {
         var packet = Data(headerLines.joined(separator: "\r\n").utf8)
         packet.append(rpData)
 
-        log("→ 发送 SMS over IP 至 \(cleanDest) (\(text.count) 字, RP-DATA \(rpData.count)B)")
+        log("→ 发送 SMS over IP 至 \(cleanDest) (\(text.count) 字, SMSC=\(smsc.isEmpty ? "默认" : smsc), RP-DATA \(rpData.count)B)")
         try await sendSIPDatagram(packet, label: "SIP MESSAGE (SMS)")
     }
 
@@ -966,7 +967,9 @@ final class IMSClient: @unchecked Sendable {
                 case 0x03:
                     log("✅ 短信已送达 SMSC (RP-ACK msgRef=\(rp.msgRef))")
                 case 0x05:
-                    log("❌ 短信被 SMSC 拒绝 (RP-ERROR msgRef=\(rp.msgRef), cause=\(rp.cause.map(String.init) ?? "unknown"))")
+                    let c = rp.cause
+                    let desc = c.map { "\($0) \(SMSPDU.rpCauseDescription($0))" } ?? "unknown"
+                    log("❌ 短信被 SMSC 拒绝 (RP-ERROR msgRef=\(rp.msgRef), cause=\(desc))")
                 default:
                     log("ℹ️ 收到 3GPP SMS 控制帧 mti=0x\(String(format: "%02X", rp.mti)) ref=\(rp.msgRef) (\(bodyData.count)B)")
                 }

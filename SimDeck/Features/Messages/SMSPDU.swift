@@ -73,9 +73,38 @@ enum SMSPDU {
         return out
     }
 
-    /// Build RP-ACK (MS→Network) acknowledging a received RP-DATA.
+    /// Build RP-ACK (MS→Network) with empty SMS-DELIVER-REPORT (3GPP TS 24.011 §7.3.3 / TS 23.040 §9.2.2.1a).
     static func buildRPAckMS2Net(msgRef: UInt8) -> Data {
-        Data([0x02, msgRef]) // MTI=0x02 (RP-ACK MS→Network)
+        Data([0x02, msgRef, 0x41, 0x02, 0x00, 0x00])
+    }
+
+    static func rpCauseDescription(_ cause: UInt8) -> String {
+        switch cause {
+        case 1: return "号码未分配"
+        case 8: return "运营商禁止"
+        case 10: return "呼叫/短信被限制"
+        case 21: return "短信传输被拒绝"
+        case 27: return "目标不可达"
+        case 28: return "无效号码"
+        case 29: return "服务未开通"
+        case 30: return "未知用户"
+        case 38: return "网络故障"
+        case 41: return "临时故障 (Temporary failure)"
+        case 42: return "网络拥塞"
+        case 50: return "功能未订阅"
+        case 69: return "功能未实现"
+        case 96: return "缺少必填字段"
+        case 111: return "协议错误"
+        default: return "未知原因"
+        }
+    }
+
+    static func presetSMSC(for plmn: String) -> String {
+        switch plmn {
+        case "23415", "23487": return "+447785016005" // Vodafone UK / Lebara UK
+        case "26202": return "+491722270333"          // Vodafone DE
+        default: return ""
+        }
     }
 
     // MARK: - SMS-DELIVER (Network→MS)
@@ -157,7 +186,7 @@ enum SMSPDU {
 
     static func encodeSubmit(destination: String, text: String, msgRef: UInt8) -> Data {
         var tpdu = Data([
-            0x01,   // SMS-SUBMIT
+            0x11,   // SMS-SUBMIT + TP-VPF=relative (10)
             msgRef, // TP-MR
         ])
         let da = encodeAddress(destination, includeLengthInDigits: true)
@@ -166,12 +195,14 @@ enum SMSPDU {
 
         if let gsm7 = encodeGSM7IfPossible(text), gsm7.count <= 160 {
             tpdu.append(0x00) // TP-DCS = GSM-7
+            tpdu.append(0xA7) // TP-VP = 24 hours
             tpdu.append(UInt8(gsm7.count))
             tpdu.append(packGSM7(septets: gsm7))
         } else {
             // UCS-2 (UTF-16BE), max 70 UTF-16 code units per single SMS
             let utf16 = Array(text.utf16.prefix(70))
             tpdu.append(0x08) // TP-DCS = UCS-2
+            tpdu.append(0xA7) // TP-VP = 24 hours
             tpdu.append(UInt8(utf16.count * 2))
             for u in utf16 {
                 tpdu.append(UInt8((u >> 8) & 0xFF))
