@@ -330,6 +330,7 @@ final class IMSClient {
                         pcscfIP: pcscfIP
                     )
                 }
+                log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
                 throw IMSClientError.rejected(parsed2.statusCode, parsed2.reason)
             } else {
                 let req2 = buildRegister(
@@ -355,6 +356,7 @@ final class IMSClient {
                         pcscfIP: pcscfIP
                     )
                 }
+                log("   SIP #2 详情: \(resp2.replacingOccurrences(of: "\r\n", with: " | ").prefix(360))")
                 throw IMSClientError.rejected(parsed2.statusCode, parsed2.reason)
             }
         }
