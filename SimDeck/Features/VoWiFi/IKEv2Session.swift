@@ -314,8 +314,9 @@ final class IKEv2Session {
                 )
             } else if subtype == 1 {
                 // AKA-Challenge
-                log("→ 收到 EAP-AKA Challenge，正在调用 USB 卡槽 USIM AUTHENTICATE…")
                 let attrs = parseEAPAttributes(from: eap.subdata(in: 8..<eap.count))
+                let attrTypes = attrs.map { String($0.type) }.joined(separator: "/")
+                log("→ 收到 EAP-AKA Challenge (属性 \(attrTypes))，正在调用 USB 卡槽 USIM AUTHENTICATE…")
                 guard let randAttr = attrs.first(where: { $0.type == 1 }), randAttr.value.count >= 18,
                       let autnAttr = attrs.first(where: { $0.type == 2 }), autnAttr.value.count >= 18 else {
                     throw IKEv2SessionError.unsupportedEAP("AKA-Challenge 缺少 AT_RAND 或 AT_AUTN")
@@ -323,6 +324,7 @@ final class IKEv2Session {
 
                 let rand = randAttr.value.subdata(in: 2..<18)
                 let autn = autnAttr.value.subdata(in: 2..<18)
+                let checkcodeAttr = attrs.first(where: { $0.type == 134 })
 
                 let authRes = try await usimAuth(rand, autn)
                 switch authRes {
@@ -332,7 +334,15 @@ final class IKEv2Session {
                     akaKeys = derivedAKA
                     lastMSK = derivedAKA.msk
 
-                    let eapResp = buildAKAChallengeResponse(eapId: eapId, res: res, kAut: derivedAKA.kAut)
+                    let eapResp = buildAKAChallengeResponse(
+                        eapId: eapId,
+                        res: res,
+                        kAut: derivedAKA.kAut,
+                        checkcodeValue: checkcodeAttr?.value
+                    )
+                    if checkcodeAttr != nil {
+                        log("   回传 AT_CHECKCODE (134)")
+                    }
                     respPayloads = try await sendEncryptedIKEAuth(
                         conn: conn,
                         keys: derived,
@@ -376,6 +386,11 @@ final class IKEv2Session {
             label: "IKE_AUTH (Final AUTH)"
         )
 
+        for p in finalResp where p.type == 41 {
+            let nCode = p.body.count >= 4 ? readUInt16(p.body, at: 2) : 0
+            let nData = p.body.count > 4 ? hex(p.body.subdata(in: 4..<p.body.count)) : ""
+            log("   Final Notify: code=\(nCode) data=\(nData.isEmpty ? "<empty>" : nData)")
+        }
         for p in finalResp where p.type == 41 {
             if let errMsg = fatalNotifyDescription(p.body) {
                 throw IKEv2SessionError.notifyError(errMsg)
@@ -861,7 +876,7 @@ final class IKEv2Session {
         return eap
     }
 
-    private func buildAKAChallengeResponse(eapId: UInt8, res: Data, kAut: Data) -> Data {
+    private func buildAKAChallengeResponse(eapId: UInt8, res: Data, kAut: Data, checkcodeValue: Data? = nil) -> Data {
         // AT_RES (type=3): type(1) + lenInWords(1) + bitLen(2) + res + pad to 4B multiple
         let padCount = (4 - (res.count % 4)) % 4
         let totalResAttrLen = 4 + res.count + padCount
@@ -871,16 +886,23 @@ final class IKEv2Session {
         atRes.append(res)
         if padCount > 0 { atRes.append(Data(repeating: 0, count: padCount)) }
 
+        var extra = Data()
+        if let ccVal = checkcodeValue, (2 + ccVal.count) % 4 == 0 {
+            extra.append(contentsOf: [134, UInt8((2 + ccVal.count) / 4)])
+            extra.append(ccVal)
+        }
+
         // AT_MAC (type=11): 5 words = 20 bytes (type(1), len(1), reserved(2), mac(16))
         let atMacZero = Data([11, 5, 0, 0]) + Data(repeating: 0, count: 16)
 
-        let totalLen = 8 + atRes.count + atMacZero.count
+        let totalLen = 8 + atRes.count + extra.count + atMacZero.count
         var eap = Data([
             2, eapId, // EAP-Response
             UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
             23, 1, 0, 0 // EAP-AKA, AKA-Challenge
         ])
         eap.append(atRes)
+        eap.append(extra)
         let macOffset = eap.count + 4
         eap.append(atMacZero)
 
