@@ -123,6 +123,8 @@ struct IKEv2InitProbeResult {
     let responseBytes: Int
     let latencyMs: Int
     let port: UInt16
+    let rawPreviewHex: String
+    let notifySummary: String?
 }
 
 enum IKEv2Probe {
@@ -204,6 +206,8 @@ enum IKEv2Probe {
                             let nextPayload = ike[16]
                             let exchangeType = ike[18]
                             let latency = Int(Date().timeIntervalSince(start) * 1000)
+                            let preview = ike.prefix(48).map { String(format: "%02X", $0) }.joined(separator: " ")
+                            let notify = Self.parseNotifySummary(from: ike)
 
                             finish(.success(IKEv2InitProbeResult(
                                 responderSPI: responderSPI,
@@ -211,7 +215,9 @@ enum IKEv2Probe {
                                 nextPayload: nextPayload,
                                 responseBytes: ike.count,
                                 latencyMs: latency,
-                                port: port
+                                port: port,
+                                rawPreviewHex: preview,
+                                notifySummary: notify
                             )))
                         }
                     })
@@ -298,5 +304,61 @@ enum IKEv2Probe {
         packet.append(header)
         packet.append(body)
         return packet
+    }
+
+    private static func parseNotifySummary(from ike: Data) -> String? {
+        guard ike.count >= 28 else { return nil }
+        var nextType = ike[16]
+        var offset = 28
+        var notes: [String] = []
+        var safety = 0
+
+        while nextType != 0 && offset + 4 <= ike.count && safety < 24 {
+            safety += 1
+            let currType = nextType
+            let followingType = ike[offset]
+            let payloadLen = (Int(ike[offset + 2]) << 8) | Int(ike[offset + 3])
+            guard payloadLen >= 4, offset + payloadLen <= ike.count else { break }
+
+            // Notify payload = 41
+            if currType == 41 && payloadLen >= 8 {
+                let notifyType = (UInt16(ike[offset + 6]) << 8) | UInt16(ike[offset + 7])
+                let spiLen = Int(ike[offset + 5])
+                let dataStart = offset + 8 + spiLen
+                let dataEnd = offset + payloadLen
+                let notifyData = (dataStart <= dataEnd) ? ike.subdata(in: dataStart..<dataEnd) : Data()
+
+                let desc = describeNotifyType(notifyType, data: notifyData)
+                notes.append(desc)
+            }
+
+            nextType = followingType
+            offset += payloadLen
+        }
+
+        return notes.isEmpty ? nil : notes.joined(separator: "; ")
+    }
+
+    private static func describeNotifyType(_ type: UInt16, data: Data) -> String {
+        switch type {
+        case 7: return "INVALID_SYNTAX (7)"
+        case 14: return "NO_PROPOSAL_CHOSEN (14) — 运营商不接受当前加密套件"
+        case 17:
+            if data.count >= 2 {
+                let dh = (UInt16(data[0]) << 8) | UInt16(data[1])
+                return "INVALID_KE_PAYLOAD (17) — 运营商要求 DH Group \(dh)"
+            }
+            return "INVALID_KE_PAYLOAD (17)"
+        case 24: return "AUTHENTICATION_FAILED (24)"
+        case 35: return "NO_ADDITIONAL_SAS (35)"
+        case 43: return "TEMPORARY_FAILURE (43)"
+        case 16388: return "NAT_DETECTION_SOURCE_IP (16388)"
+        case 16389: return "NAT_DETECTION_DESTINATION_IP (16389)"
+        case 16396: return "COOKIE (16396)"
+        case 16406: return "REDIRECT (16406)"
+        case 16418: return "IKEV2_FRAGMENTATION_SUPPORTED (16418)"
+        case 16430: return "SIGNATURE_HASH_ALGORITHMS (16430)"
+        default: return "Notify(\(type))"
+        }
     }
 }

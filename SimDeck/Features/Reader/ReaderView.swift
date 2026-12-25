@@ -14,6 +14,7 @@ struct ReaderView: View {
     @State private var deletingProfile: EUICCProfile?
     @State private var showAdvancedBLE = false
     @State private var showDebugLog = false
+    @State private var showVoWiFiLog = false
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 14)
@@ -315,6 +316,29 @@ struct ReaderView: View {
                 Text(voWiFiManager.statusSummary)
                     .font(.caption2)
                     .foregroundStyle(voWiFiManager.failedStage != nil ? .red : .secondary)
+            }
+
+            if !voWiFiManager.logs.isEmpty {
+                DisclosureGroup("开启过程日志（\(voWiFiManager.logs.count)）", isExpanded: $showVoWiFiLog) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Spacer()
+                            Button("复制日志") {
+                                UIPasteboard.general.string = voWiFiManager.formattedLogs()
+                            }
+                            .font(.caption2)
+                        }
+                        ForEach(Array(voWiFiManager.logs.enumerated()), id: \.offset) { _, line in
+                            Text(line)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption)
             }
         }
         .padding(14)

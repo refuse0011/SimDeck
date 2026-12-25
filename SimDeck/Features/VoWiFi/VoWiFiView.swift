@@ -86,12 +86,26 @@ struct VoWiFiView: View {
                 }
 
                 if !voWiFiManager.logs.isEmpty {
-                    Section("握手日志") {
+                    Section {
                         ForEach(Array(voWiFiManager.logs.enumerated()), id: \.offset) { _, line in
                             Text(line)
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
+                        }
+                    } header: {
+                        HStack {
+                            Text("开启过程日志 (\(voWiFiManager.logs.count))")
+                            Spacer()
+                            Button("复制") {
+                                UIPasteboard.general.string = voWiFiManager.formattedLogs()
+                            }
+                            .font(.caption)
+                            Button("清空") {
+                                voWiFiManager.clearLogs()
+                            }
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                         }
                     }
                 }

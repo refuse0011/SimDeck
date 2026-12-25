@@ -95,14 +95,22 @@ final class VoWiFiManager: ObservableObject {
             let probe = try await IKEv2Probe.sendSAInitProbe(to: primaryIP, port: 4500, timeoutSeconds: 4.5)
             ikeResult = probe
             completedStageIndex = VoWiFiStage.ike.rawValue
-            log("✅ UDP/4500 收到响应 (\(probe.latencyMs) ms): SPIr=\(probe.responderSPI) exch=\(probe.exchangeType) len=\(probe.responseBytes)B")
+            log("✅ UDP/4500 收到响应 (\(probe.latencyMs) ms): SPIr=\(probe.responderSPI) exch=\(probe.exchangeType) next=\(probe.nextPayload) len=\(probe.responseBytes)B")
+            if let notify = probe.notifySummary {
+                log("   Notify: \(notify)")
+            }
+            log("   Raw: \(probe.rawPreviewHex)")
         } catch {
             log("ℹ️ UDP/4500 未响应（\(error.localizedDescription)），回退探测 UDP/500…")
             do {
                 let probe = try await IKEv2Probe.sendSAInitProbe(to: primaryIP, port: 500, timeoutSeconds: 4.5)
                 ikeResult = probe
                 completedStageIndex = VoWiFiStage.ike.rawValue
-                log("✅ UDP/500 收到响应 (\(probe.latencyMs) ms): SPIr=\(probe.responderSPI) exch=\(probe.exchangeType) len=\(probe.responseBytes)B")
+                log("✅ UDP/500 收到响应 (\(probe.latencyMs) ms): SPIr=\(probe.responderSPI) exch=\(probe.exchangeType) next=\(probe.nextPayload) len=\(probe.responseBytes)B")
+                if let notify = probe.notifySummary {
+                    log("   Notify: \(notify)")
+                }
+                log("   Raw: \(probe.rawPreviewHex)")
             } catch {
                 failedStage = .ike
                 activeStage = nil
@@ -126,6 +134,14 @@ final class VoWiFiManager: ObservableObject {
         failedStage = nil
         statusSummary = "已停止"
         logs.append("[\(Self.timestamp())] 已停止 VoWiFi 会话")
+    }
+
+    func formattedLogs() -> String {
+        logs.joined(separator: "\n")
+    }
+
+    func clearLogs() {
+        logs = []
     }
 
     private func maskIMSI(_ imsi: String) -> String {
