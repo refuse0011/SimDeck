@@ -796,9 +796,7 @@ final class IKEv2Session {
         data.append(contentsOf: [0x00, 0x01, 0x00, 0x00]) // INTERNAL_IP4_ADDRESS (1)
         data.append(contentsOf: [0x00, 0x03, 0x00, 0x00]) // INTERNAL_IP4_DNS (3)
         data.append(contentsOf: [0x00, 0x14, 0x00, 0x00]) // P_CSCF_IP4_ADDRESS (20)
-        data.append(contentsOf: [0x00, 0x15, 0x00, 0x00]) // P_CSCF_IP6_ADDRESS (21)
         data.append(contentsOf: [0x40, 0x00, 0x00, 0x00]) // 3GPP P_CSCF_IP4_ADDRESS (16384)
-        data.append(contentsOf: [0x40, 0x02, 0x00, 0x00]) // 3GPP P_CSCF_IP6_ADDRESS (16386)
         return data
     }
 
@@ -1066,6 +1064,14 @@ final class IKEv2Session {
                 if type == 1 { inner = ip }
                 else if type == 3 { dns.append(ip) }
                 else if type == 16384 || type == 20 { pcscf.append(ip) }
+            } else if len == 16 {
+                var groups: [String] = []
+                var idx = 0
+                while idx + 1 < 16 {
+                    groups.append(String(format: "%x", (UInt16(val[idx]) << 8) | UInt16(val[idx + 1])))
+                    idx += 2
+                }
+                desc.append("\(type)=\(groups.joined(separator: ":"))")
             } else {
                 desc.append("\(type)(\(len)B)=\(hex(val))")
             }
