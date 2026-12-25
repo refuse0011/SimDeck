@@ -29,6 +29,7 @@ final class IMSClient {
     private let session: IKEv2Session
     private let tunnel: UserspaceESPTunnel
     private let identity: USIMIdentity
+    private let homeDomainOverride: String?
     private let usimAuth: USIMAuthProvider
     private let log: LogHandler
 
@@ -42,12 +43,14 @@ final class IMSClient {
         session: IKEv2Session,
         tunnel: UserspaceESPTunnel,
         identity: USIMIdentity,
+        homeDomainOverride: String? = nil,
         usimAuth: @escaping USIMAuthProvider,
         log: @escaping LogHandler
     ) {
         self.session = session
         self.tunnel = tunnel
         self.identity = identity
+        self.homeDomainOverride = homeDomainOverride
         self.usimAuth = usimAuth
         self.log = log
     }
@@ -56,15 +59,28 @@ final class IMSClient {
         guard !tunnel.innerIPv4.isEmpty else {
             throw IMSClientError.missingConfig("未分配内网 IPv4")
         }
-        guard let pcscfIP = tunnel.pcscfAddresses.first else {
+        guard !tunnel.pcscfAddresses.isEmpty else {
             throw IMSClientError.missingConfig("未下发 P-CSCF 地址")
         }
 
-        let paddedMNC = identity.mnc.count == 2 ? "0\(identity.mnc)" : identity.mnc
-        let homeDomain = "ims.mnc\(paddedMNC).mcc\(identity.mcc).3gppnetwork.org"
+        let trimmedOverride = homeDomainOverride?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let homeDomain = trimmedOverride.isEmpty ? identity.defaultIMSDomain : trimmedOverride
         let impi = "\(identity.imsi)@\(homeDomain)"
         let impu = "sip:\(identity.imsi)@\(homeDomain)"
 
+        var lastError: Error?
+        for pcscfIP in tunnel.pcscfAddresses {
+            do {
+                return try await registerWithPCSCF(pcscfIP: pcscfIP, homeDomain: homeDomain, impi: impi, impu: impu)
+            } catch {
+                lastError = error
+                log("⚠️ P-CSCF \(pcscfIP) 失败：\(error.localizedDescription)")
+            }
+        }
+        throw lastError ?? IMSClientError.missingConfig("所有 P-CSCF 均无法响应")
+    }
+
+    private func registerWithPCSCF(pcscfIP: String, homeDomain: String, impi: String, impu: String) async throws -> IMSRegistrationResult {
         // 1. Initial SIP REGISTER (unauthenticated)
         let req1 = buildRegister(
             homeDomain: homeDomain,

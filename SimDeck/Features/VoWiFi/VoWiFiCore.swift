@@ -34,6 +34,11 @@ struct USIMIdentity: Equatable {
         return "epdg.epc.mnc\(paddedMNC).mcc\(mcc).pub.3gppnetwork.org"
     }
 
+    var defaultIMSDomain: String {
+        let paddedMNC = mnc.count == 2 ? "0\(mnc)" : mnc
+        return "ims.mnc\(paddedMNC).mcc\(mcc).3gppnetwork.org"
+    }
+
     var eapAKANAI: String {
         let paddedMNC = mnc.count == 2 ? "0\(mnc)" : mnc
         return "0\(imsi)@nai.epc.mnc\(paddedMNC).mcc\(mcc).3gppnetwork.org"

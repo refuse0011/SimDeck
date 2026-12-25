@@ -1,0 +1,81 @@
+import SwiftUI
+
+struct VoWiFiConfigSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject var voWiFiManager: VoWiFiManager
+    let identity: USIMIdentity?
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("可选：自定义 IMEI（仅存本机，留空使用默认）", text: $voWiFiManager.customIMEI)
+                        .keyboardType(.numberPad)
+                        .font(.footnote.monospaced())
+                } header: {
+                    Text("设备标识 (IMEI)")
+                } footer: {
+                    Text("部分运营商在认证阶段会核对设备标识；如不需要可留空，仅保存在本机。")
+                }
+
+                Section("IMS") {
+                    LabeledContent("Domain") {
+                        TextField(identity?.defaultIMSDomain ?? "自动按 PLMN 推导", text: $voWiFiManager.customIMSDomain)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                    }
+                    LabeledContent("APN (IDr)") {
+                        TextField("ims", text: $voWiFiManager.customAPN)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                    }
+                    LabeledContent("ePDG") {
+                        TextField(identity?.defaultEPDGHost ?? "自动按 PLMN 推导", text: $voWiFiManager.customEPDGOverride)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .font(.caption.monospaced())
+                    }
+                    LabeledContent("IP", value: "ipv4")
+                    LabeledContent("IPsec", value: "on")
+                    if let identity {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("NAI").font(.caption).foregroundStyle(.secondary)
+                            Text(identity.eapAKANAI)
+                                .font(.caption2.monospaced())
+                                .textSelection(.enabled)
+                        }
+                    }
+                }
+
+                Section("IKE / ESP") {
+                    LabeledContent("IKE", value: voWiFiManager.negotiatedIKESummary)
+                        .font(.caption.monospaced())
+                    LabeledContent("ESP", value: voWiFiManager.negotiatedESPSummary)
+                        .font(.caption.monospaced())
+                    Stepper("Keepalive: \(voWiFiManager.keepaliveSeconds)s", value: $voWiFiManager.keepaliveSeconds, in: 10...60, step: 5)
+                }
+
+                if let tunnel = voWiFiManager.espTunnel {
+                    Section("当前隧道信息") {
+                        LabeledContent("内网 IPv4", value: tunnel.innerIPv4)
+                        LabeledContent("P-CSCF", value: tunnel.pcscfAddresses.joined(separator: ", "))
+                        LabeledContent("ESP Out SPI", value: tunnel.responderSPI.map { String(format: "%02X", $0) }.joined())
+                        LabeledContent("ESP In SPI", value: tunnel.initiatorSPI.map { String(format: "%02X", $0) }.joined())
+                    }
+                }
+            }
+            .navigationTitle("查看 / 修改配置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+    }
+}

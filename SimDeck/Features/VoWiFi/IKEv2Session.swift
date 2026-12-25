@@ -354,7 +354,9 @@ final class IKEv2Session {
             espEncBytes: espSuite.encrKeyBytes,
             espIntBytes: espSuite.integKeyBytes
         )
-        log("✅ ESP 隧道建立成功！套件=\(espSuite.summary)  内网 IP=\(innerIPv4.isEmpty ? "—" : innerIPv4)  P-CSCF=\(pcscf.joined(separator: ", "))")
+        let espSuiteStr = "\(espSuite.encrKeyBytes == 16 ? "AES-128-CBC" : "AES-256-CBC") / \(espSuite.integAlg == 2 ? "HMAC-SHA1-96" : (espSuite.integAlg == 13 ? "HMAC-SHA384-192" : "HMAC-SHA256-128"))"
+        log("✅ ESP 隧道建立成功！套件=\(espSuiteStr)  SPIout=\(hex(responderESPSPI)) SPIin=\(hex(initiatorESPSPI))")
+        log("   内网 IP=\(innerIPv4.isEmpty ? "—" : innerIPv4)  P-CSCF=\(pcscf.joined(separator: ", "))")
 
         return UserspaceESPTunnel(
             initiatorSPI: initiatorESPSPI,
@@ -375,6 +377,7 @@ final class IKEv2Session {
             throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
         }
         let espOut = try tunnel.encapsulate(ipPacket: ipPacket, nextHeader: 4)
+        log("   [ESP TX] \(label) raw=\(ipPacket.count)B esp=\(espOut.count)B SPI=\(hex(tunnel.responderSPI))")
         let espIn = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
             let lock = NSLock()
             var done = false
@@ -385,7 +388,7 @@ final class IKEv2Session {
                 cont.resume(with: res)
             }
             queue.asyncAfter(deadline: .now() + timeout) {
-                finish(.failure(IKEv2SessionError.timeout(label)))
+                finish(.failure(IKEv2SessionError.timeout("\(label) (ESP TX \(espOut.count)B 无回包)")))
             }
             @Sendable func readNext() {
                 conn.receiveMessage { data, _, _, recvErr in
@@ -396,9 +399,11 @@ final class IKEv2Session {
                     }
                     // Skip IKE keepalive / non-ESP packets (4-byte zero marker or 1-byte 0xFF)
                     if data.count <= 1 || (data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0])) {
+                        self.log("   [ESP RX skip] len=\(data.count)B")
                         readNext()
                         return
                     }
+                    self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
                     finish(.success(data))
                 }
             }
@@ -408,6 +413,7 @@ final class IKEv2Session {
             })
         }
         let decapped = try tunnel.decapsulate(espPacket: espIn)
+        log("   [ESP OK] decap=\(decapped.payload.count)B nextHdr=\(decapped.nextHeader)")
         return decapped.payload
     }
 

@@ -15,6 +15,7 @@ struct ReaderView: View {
     @State private var showAdvancedBLE = false
     @State private var showDebugLog = false
     @State private var showVoWiFiLog = false
+    @State private var showVoWiFiConfig = false
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 14)
@@ -87,6 +88,9 @@ struct ReaderView: View {
             }
             .sheet(isPresented: $showingScanner) {
                 DownloadESIMSheet(usbReader: usbReader)
+            }
+            .sheet(isPresented: $showVoWiFiConfig) {
+                VoWiFiConfigSheet(voWiFiManager: voWiFiManager, identity: usbReader.usimIdentity)
             }
             .alert("修改 Profile 昵称", isPresented: Binding(
                 get: { renamingProfile != nil },
@@ -272,6 +276,22 @@ struct ReaderView: View {
                         .padding(.vertical, 4)
                         .background(Color(.tertiarySystemFill))
                         .clipShape(Capsule())
+                }
+                Menu {
+                    Button {
+                        showVoWiFiConfig = true
+                    } label: {
+                        Label("查看 / 修改配置", systemImage: "slider.horizontal.3")
+                    }
+                    Button {
+                        showVoWiFiLog = true
+                    } label: {
+                        Label("连接日志", systemImage: "doc.text")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.body)
+                        .foregroundStyle(.secondary)
                 }
                 Toggle("", isOn: Binding(
                     get: { voWiFiManager.isEnabled },

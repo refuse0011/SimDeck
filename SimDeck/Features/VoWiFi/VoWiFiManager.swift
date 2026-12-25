@@ -8,6 +8,12 @@ final class VoWiFiManager: ObservableObject {
     @Published private(set) var activeStage: VoWiFiStage?
     @Published private(set) var failedStage: VoWiFiStage?
     @Published var customEPDGOverride = ""
+    @Published var customIMSDomain = ""
+    @Published var customAPN = "ims"
+    @Published var customIMEI = ""
+    @Published var keepaliveSeconds = 20
+    @Published private(set) var negotiatedIKESummary = "自动协商 (AES-128/256 + SHA1/256 + MODP/ECP)"
+    @Published private(set) var negotiatedESPSummary = "自动协商 (AES-128/256 + SHA1/256)"
     @Published private(set) var resolvedResult: EPDGResolveResult?
     @Published private(set) var espTunnel: UserspaceESPTunnel?
     @Published private(set) var imsRegistration: IMSRegistrationResult?
@@ -123,6 +129,7 @@ final class VoWiFiManager: ObservableObject {
                     session: session,
                     tunnel: tunnel,
                     identity: identity,
+                    homeDomainOverride: customIMSDomain,
                     usimAuth: usimAuth,
                     log: log
                 )
