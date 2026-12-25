@@ -1,0 +1,55 @@
+workflows:
+  build-unsigned-ipa:
+    name: Build Unsigned iOS IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 30
+    environment:
+      # 默认使用最新正式版（当前为 Xcode 27.2），如需指定旧版可改成具体版本号
+      xcode: latest
+    scripts:
+      - name: Check Xcode version
+        script: |
+          xcodebuild -version
+      - name: Install XcodeGen
+        script: |
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+      - name: Generate Xcode project
+        script: |
+          xcodegen generate
+      - name: Build unsigned Release app
+        script: |
+          set -o pipefail
+          xcodebuild \
+            -project SimDeck.xcodeproj \
+            -scheme SimDeck \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build
+      - name: Package unsigned IPA
+        script: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/SimDeck.app"
+          test -d "$APP_PATH"
+          rm -rf build/ipa build/SimDeck-unsigned.ipa
+          mkdir -p build/ipa/Payload
+          cp -R "$APP_PATH" build/ipa/Payload/
+          (cd build/ipa && zip -rq ../SimDeck-unsigned.ipa Payload)
+          ls -lh build/SimDeck-unsigned.ipa
+          shasum -a 256 build/SimDeck-unsigned.ipa
+    artifacts:
+      - build/SimDeck-unsigned.ipa
