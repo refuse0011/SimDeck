@@ -10,6 +10,7 @@ final class VoWiFiManager: ObservableObject {
     @Published var customEPDGOverride = ""
     @Published private(set) var resolvedResult: EPDGResolveResult?
     @Published private(set) var espTunnel: UserspaceESPTunnel?
+    @Published private(set) var imsRegistration: IMSRegistrationResult?
     @Published private(set) var statusSummary: String = "未启动"
     @Published private(set) var logs: [String] = []
 
@@ -39,6 +40,7 @@ final class VoWiFiManager: ObservableObject {
         failedStage = nil
         resolvedResult = nil
         espTunnel = nil
+        imsRegistration = nil
         logs = []
 
         func log(_ msg: String) {
@@ -113,9 +115,31 @@ final class VoWiFiManager: ObservableObject {
                 let tunnel = try await session.establishTunnel()
                 self.espTunnel = tunnel
                 self.completedStageIndex = VoWiFiStage.tunnel.rawValue
-                self.activeStage = nil
-                self.statusSummary = "ESP 隧道已建立！内网 IP: \(tunnel.innerIPv4.isEmpty ? "已分配" : tunnel.innerIPv4)"
-                log("下一步：在 ESP 隧道内向 P-CSCF (\(tunnel.pcscfAddresses.joined(separator: ", "))) 发起 SIP REGISTER / SMS。")
+                self.activeStage = .ims
+                self.statusSummary = "ESP 隧道已通 (\(tunnel.innerIPv4))，正在发起 IMS SIP REGISTER…"
+
+                // Stage 5: IMS SIP REGISTER over userspace ESP tunnel
+                let ims = IMSClient(
+                    session: session,
+                    tunnel: tunnel,
+                    identity: identity,
+                    usimAuth: usimAuth,
+                    log: log
+                )
+                do {
+                    let reg = try await ims.register()
+                    self.imsRegistration = reg
+                    self.completedStageIndex = VoWiFiStage.ready.rawValue
+                    self.activeStage = nil
+                    let uriPart = reg.associatedURI.map { " · \($0)" } ?? ""
+                    self.statusSummary = "✅ IMS 已注册就绪！\(tunnel.innerIPv4)\(uriPart)"
+                    log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
+                } catch {
+                    self.failedStage = .ims
+                    self.activeStage = nil
+                    self.statusSummary = "ESP 隧道已通，但 IMS 注册失败：\(error.localizedDescription)"
+                    log("❌ IMS 注册失败：\(error.localizedDescription)")
+                }
                 return
             } catch {
                 session.close()
@@ -143,6 +167,7 @@ final class VoWiFiManager: ObservableObject {
         activeSession?.close()
         activeSession = nil
         espTunnel = nil
+        imsRegistration = nil
         isEnabled = false
         isRunning = false
         activeStage = nil

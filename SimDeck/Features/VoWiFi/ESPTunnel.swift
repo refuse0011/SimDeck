@@ -6,15 +6,17 @@ import Security
 final class UserspaceESPTunnel {
     let initiatorSPI: Data // 4 bytes (inbound SPI)
     let responderSPI: Data // 4 bytes (outbound SPI)
-    let encKeyOut: Data    // 32 bytes (AES-256-CBC)
-    let intKeyOut: Data    // 32 bytes (HMAC-SHA256-128)
+    let encKeyOut: Data    // 16 or 32 bytes (AES-128/256-CBC)
+    let intKeyOut: Data
     let encKeyIn: Data
     let intKeyIn: Data
+    let integAlg: UInt16   // 2=HMAC-SHA1-96, 12=HMAC-SHA256-128, 13=HMAC-SHA384-192
     let innerIPv4: String
     let pcscfAddresses: [String]
     let dnsAddresses: [String]
 
     private var outboundSeq: UInt32 = 0
+    private var icvBytes: Int { integAlg == 2 ? 12 : (integAlg == 13 ? 24 : 16) }
 
     init(
         initiatorSPI: Data,
@@ -23,6 +25,7 @@ final class UserspaceESPTunnel {
         intKeyOut: Data,
         encKeyIn: Data,
         intKeyIn: Data,
+        integAlg: UInt16 = 12,
         innerIPv4: String,
         pcscfAddresses: [String],
         dnsAddresses: [String]
@@ -33,6 +36,7 @@ final class UserspaceESPTunnel {
         self.intKeyOut = intKeyOut
         self.encKeyIn = encKeyIn
         self.intKeyIn = intKeyIn
+        self.integAlg = integAlg
         self.innerIPv4 = innerIPv4
         self.pcscfAddresses = pcscfAddresses
         self.dnsAddresses = dnsAddresses
@@ -66,17 +70,18 @@ final class UserspaceESPTunnel {
         ])
         esp.append(ivData)
         esp.append(ciphertext)
-        esp.append(IKEv2Keys.hmacSHA256_128(key: intKeyOut, data: esp))
+        esp.append(IKEv2Keys.computeICV(alg: integAlg, key: intKeyOut, data: esp))
         return esp
     }
 
     func decapsulate(espPacket: Data) throws -> (payload: Data, nextHeader: UInt8) {
-        guard espPacket.count >= 8 + 16 + 16 + 16 else {
+        let icvLen = icvBytes
+        guard espPacket.count >= 8 + 16 + 16 + icvLen else {
             throw IKEv2CryptoError.invalidPadding
         }
-        let authData = espPacket.prefix(espPacket.count - 16)
-        let icv = espPacket.suffix(16)
-        let expected = IKEv2Keys.hmacSHA256_128(key: intKeyIn, data: authData)
+        let authData = espPacket.prefix(espPacket.count - icvLen)
+        let icv = espPacket.suffix(icvLen)
+        let expected = IKEv2Keys.computeICV(alg: integAlg, key: intKeyIn, data: authData)
         guard icv == expected else {
             throw IKEv2CryptoError.icvMismatch
         }

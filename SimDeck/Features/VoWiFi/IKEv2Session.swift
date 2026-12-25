@@ -339,15 +339,22 @@ final class IKEv2Session {
             dns = cfg.dns
             pcscf = cfg.pcscf
         }
+        var espSuite = NegotiatedSuite(encrKeyBytes: chosenSuite.encrKeyBytes, prfAlg: chosenSuite.prfAlg, integAlg: chosenSuite.integAlg)
         if let sa2 = finalResp.first(where: { $0.type == 33 }), sa2.body.count >= 12 {
             // First proposal SPI at offset 8..12 when spiSize == 4
             if sa2.body[6] == 4 {
                 responderESPSPI = sa2.body.subdata(in: 8..<12)
             }
+            espSuite = parseChosenSASuite(from: sa2.body)
         }
 
-        let childKeys = derived.deriveChildSAKeys(nonceI: nonceI, nonceR: nonceR)
-        log("✅ ESP 隧道建立成功！内网 IP=\(innerIPv4.isEmpty ? "—" : innerIPv4)  P-CSCF=\(pcscf.joined(separator: ", "))")
+        let childKeys = derived.deriveChildSAKeys(
+            nonceI: nonceI,
+            nonceR: nonceR,
+            espEncBytes: espSuite.encrKeyBytes,
+            espIntBytes: espSuite.integKeyBytes
+        )
+        log("✅ ESP 隧道建立成功！套件=\(espSuite.summary)  内网 IP=\(innerIPv4.isEmpty ? "—" : innerIPv4)  P-CSCF=\(pcscf.joined(separator: ", "))")
 
         return UserspaceESPTunnel(
             initiatorSPI: initiatorESPSPI,
@@ -356,10 +363,52 @@ final class IKEv2Session {
             intKeyOut: childKeys.intI,
             encKeyIn: childKeys.encR,
             intKeyIn: childKeys.intR,
+            integAlg: espSuite.integAlg,
             innerIPv4: innerIPv4,
             pcscfAddresses: pcscf,
             dnsAddresses: dns
         )
+    }
+
+    func exchangeESP(tunnel: UserspaceESPTunnel, ipPacket: Data, label: String, timeout: Double = 6.0) async throws -> Data {
+        guard let conn = self.connection else {
+            throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
+        }
+        let espOut = try tunnel.encapsulate(ipPacket: ipPacket, nextHeader: 4)
+        let espIn = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            let lock = NSLock()
+            var done = false
+            @Sendable func finish(_ res: Result<Data, Error>) {
+                lock.lock(); defer { lock.unlock() }
+                guard !done else { return }
+                done = true
+                cont.resume(with: res)
+            }
+            queue.asyncAfter(deadline: .now() + timeout) {
+                finish(.failure(IKEv2SessionError.timeout(label)))
+            }
+            @Sendable func readNext() {
+                conn.receiveMessage { data, _, _, recvErr in
+                    if let recvErr { finish(.failure(recvErr)); return }
+                    guard let data else {
+                        finish(.failure(IKEv2SessionError.invalidResponse("收到空 ESP 响应")))
+                        return
+                    }
+                    // Skip IKE keepalive / non-ESP packets (4-byte zero marker or 1-byte 0xFF)
+                    if data.count <= 1 || (data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0])) {
+                        readNext()
+                        return
+                    }
+                    finish(.success(data))
+                }
+            }
+            conn.send(content: espOut, completion: .contentProcessed { sendErr in
+                if let sendErr { finish(.failure(sendErr)); return }
+                readNext()
+            })
+        }
+        let decapped = try tunnel.decapsulate(espPacket: espIn)
+        return decapped.payload
     }
 
     func close() {
