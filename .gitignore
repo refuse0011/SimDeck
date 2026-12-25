@@ -1,0 +1,23 @@
+# Xcode & build outputs
+*.xcodeproj
+*.xcworkspace
+build/
+DerivedData/
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# macOS
+.DS_Store
+
+# User-specific Xcode files
+xcuserdata/
+*.xccheckout
+*.moved-aside
+*.xcuserstate
+
+# Secrets / signing
+*.p12
+*.mobileprovision
+*.cer
+.env
