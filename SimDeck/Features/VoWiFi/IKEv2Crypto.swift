@@ -27,7 +27,8 @@ enum AESCBCHelper {
             throw IKEv2CryptoError.invalidKeyLength
         }
         var outLength = 0
-        var outBuffer = Data(count: data.count)
+        let outCapacity = data.count
+        var outBuffer = Data(count: outCapacity)
         let status = outBuffer.withUnsafeMutableBytes { outPtr in
             data.withUnsafeBytes { inPtr in
                 key.withUnsafeBytes { keyPtr in
@@ -39,7 +40,7 @@ enum AESCBCHelper {
                             keyPtr.baseAddress, key.count,
                             ivPtr.baseAddress,
                             inPtr.baseAddress, data.count,
-                            outPtr.baseAddress, outBuffer.count,
+                            outPtr.baseAddress, outCapacity,
                             &outLength
                         )
                     }
@@ -59,7 +60,8 @@ enum AESCBCHelper {
             throw IKEv2CryptoError.invalidKeyLength
         }
         var outLength = 0
-        var outBuffer = Data(count: data.count)
+        let outCapacity = data.count
+        var outBuffer = Data(count: outCapacity)
         let status = outBuffer.withUnsafeMutableBytes { outPtr in
             data.withUnsafeBytes { inPtr in
                 key.withUnsafeBytes { keyPtr in
@@ -71,7 +73,7 @@ enum AESCBCHelper {
                             keyPtr.baseAddress, key.count,
                             ivPtr.baseAddress,
                             inPtr.baseAddress, data.count,
-                            outPtr.baseAddress, outBuffer.count,
+                            outPtr.baseAddress, outCapacity,
                             &outLength
                         )
                     }

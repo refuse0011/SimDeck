@@ -539,7 +539,7 @@ final class IKEv2Session {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
             let lock = NSLock()
             var done = false
-            func finish(_ res: Result<Void, Error>) {
+            @Sendable func finish(_ res: Result<Void, Error>) {
                 lock.lock(); defer { lock.unlock() }
                 guard !done else { return }
                 done = true
@@ -557,10 +557,11 @@ final class IKEv2Session {
     }
 
     private func exchange(conn: NWConnection, packet: Data, label: String, timeout: Double = 6.0) async throws -> Data {
-        try await withCheckedThrowingContinuation { cont in
+        let isNATT = (self.port == 4500)
+        return try await withCheckedThrowingContinuation { cont in
             let lock = NSLock()
             var done = false
-            func finish(_ res: Result<Data, Error>) {
+            @Sendable func finish(_ res: Result<Data, Error>) {
                 lock.lock(); defer { lock.unlock() }
                 guard !done else { return }
                 done = true
@@ -577,7 +578,7 @@ final class IKEv2Session {
                         finish(.failure(IKEv2SessionError.invalidResponse("收到空响应")))
                         return
                     }
-                    if self.port == 4500 && data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0]) {
+                    if isNATT && data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0]) {
                         finish(.success(data.subdata(in: 4..<data.count)))
                     } else {
                         finish(.success(data))
