@@ -341,11 +341,17 @@ final class IKEv2Session {
         }
         var espSuite = NegotiatedSuite(encrKeyBytes: chosenSuite.encrKeyBytes, prfAlg: chosenSuite.prfAlg, integAlg: chosenSuite.integAlg)
         if let sa2 = finalResp.first(where: { $0.type == 33 }), sa2.body.count >= 12 {
-            // First proposal SPI at offset 8..12 when spiSize == 4
+            log("   SAr2 raw: \(hex(sa2.body))")
             if sa2.body[6] == 4 {
                 responderESPSPI = sa2.body.subdata(in: 8..<12)
             }
             espSuite = parseChosenSASuite(from: sa2.body)
+        }
+        if let tsi = finalResp.first(where: { $0.type == 44 }) {
+            log("   TSi raw: \(hex(tsi.body))")
+        }
+        if let tsr = finalResp.first(where: { $0.type == 45 }) {
+            log("   TSr raw: \(hex(tsr.body))")
         }
 
         let childKeys = derived.deriveChildSAKeys(
@@ -559,10 +565,20 @@ final class IKEv2Session {
 
         var ni = Data()
         let niLen = 4 + nonceI.count
-        ni.append(contentsOf: [0x00, 0x00, UInt8((niLen >> 8) & 0xFF), UInt8(niLen & 0xFF)])
+        ni.append(contentsOf: [41, 0x00, UInt8((niLen >> 8) & 0xFF), UInt8(niLen & 0xFF)]) // next = Notify (41)
         ni.append(nonceI)
 
-        let body = sa + ke + ni
+        // RFC 7296 §2.23 NAT_DETECTION_SOURCE_IP (16388) & NAT_DETECTION_DESTINATION_IP (16389)
+        let natSrcHash = Data(Insecure.SHA1.hash(data: spiI + Data(repeating: 0, count: 8) + Data([10, 0, 0, 1, UInt8(port >> 8), UInt8(port & 0xFF)])))
+        let natDstHash = Data(Insecure.SHA1.hash(data: spiI + Data(repeating: 0, count: 8) + Data([1, 1, 1, 1, UInt8(port >> 8), UInt8(port & 0xFF)])))
+        let natSrcLen = 8 + natSrcHash.count
+        var natSrc = Data([41, 0x00, UInt8((natSrcLen >> 8) & 0xFF), UInt8(natSrcLen & 0xFF), 0x00, 0x00, 0x40, 0x04])
+        natSrc.append(natSrcHash)
+        let natDstLen = 8 + natDstHash.count
+        var natDst = Data([0x00, 0x00, UInt8((natDstLen >> 8) & 0xFF), UInt8(natDstLen & 0xFF), 0x00, 0x00, 0x40, 0x05])
+        natDst.append(natDstHash)
+
+        let body = sa + ke + ni + natSrc + natDst
         let total = 28 + body.count
         var hdr = Data()
         hdr.append(spiI)
