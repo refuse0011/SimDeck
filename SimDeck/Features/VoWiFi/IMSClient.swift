@@ -754,7 +754,7 @@ final class IMSClient: @unchecked Sendable {
         let prefURI = preferredIdentityURI()
         let reqURI = smsc.isEmpty ? "sip:\(activeHomeDomain)" : "sip:\(smsc)@\(activeHomeDomain);user=phone"
 
-        let headerLines = [
+        var headerLines = [
             "MESSAGE \(reqURI) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
             "Max-Forwards: 70",
@@ -766,10 +766,13 @@ final class IMSClient: @unchecked Sendable {
             "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
             "Request-Disposition: no-fork",
             "Content-Type: application/vnd.3gpp.sms",
-            "Content-Length: \(rpData.count)",
-            "",
-            ""
+            "Content-Length: \(rpData.count)"
         ]
+        if let sr = activeServiceRoute, !sr.isEmpty {
+            headerLines.append("Route: \(sr)")
+        }
+        headerLines.append("")
+        headerLines.append("")
         var packet = Data(headerLines.joined(separator: "\r\n").utf8)
         packet.append(rpData)
 
@@ -969,7 +972,10 @@ final class IMSClient: @unchecked Sendable {
                 case 0x05:
                     let c = rp.cause
                     let desc = c.map { "\($0) \(SMSPDU.rpCauseDescription($0))" } ?? "unknown"
+                    let hexBody = bodyData.map { String(format: "%02X", $0) }.joined()
+                    let fromH = headers["from"] ?? "<none>"
                     log("❌ 短信被 SMSC 拒绝 (RP-ERROR msgRef=\(rp.msgRef), cause=\(desc))")
+                    log("   [RP-ERROR] from=\(fromH) raw=\(hexBody)")
                 default:
                     log("ℹ️ 收到 3GPP SMS 控制帧 mti=0x\(String(format: "%02X", rp.mti)) ref=\(rp.msgRef) (\(bodyData.count)B)")
                 }
