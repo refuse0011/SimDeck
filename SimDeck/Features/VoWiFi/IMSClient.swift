@@ -227,11 +227,16 @@ final class IMSClient {
 
         // 2. Parse WWW-Authenticate digest challenge (AKAv1-MD5)
         let params = parseDigestParams(wwwAuth)
-        guard let nonceB64 = params["nonce"],
-              let nonceBytes = Data(base64Encoded: nonceB64),
+        var rawNonce = params["nonce"] ?? ""
+        rawNonce = rawNonce.replacingOccurrences(of: " ", with: "").replacingOccurrences(of: "\t", with: "")
+        while rawNonce.count % 4 != 0 { rawNonce.append("=") }
+        guard !rawNonce.isEmpty,
+              let nonceBytes = Data(base64Encoded: rawNonce, options: .ignoreUnknownCharacters),
               nonceBytes.count >= 32 else {
-            throw IMSClientError.invalidChallenge("nonce 缺失或不足 32 字节")
+            log("   WWW-Authenticate raw: \(wwwAuth)")
+            throw IMSClientError.invalidChallenge("nonce 缺失或不足 32 字节 (raw len=\(rawNonce.count))")
         }
+        let nonceB64 = params["nonce"] ?? rawNonce
         let realm = params["realm"] ?? homeDomain
         let qop = params["qop"]
         let opaque = params["opaque"]
@@ -363,7 +368,7 @@ final class IMSClient {
             guard let udp = IPv6UDPPacket.buildUDP(srcIP: localIP, srcPort: localPort, dstIP: pcscfIP, dstPort: remotePort, payload: sipData) else {
                 throw IMSClientError.missingConfig("构造 IPv6/UDP 包失败")
             }
-            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 17, payload: udp, maxPacketBytes: 1280)
+            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 17, payload: udp, maxPacketBytes: 1200)
         } else {
             frags = IPv4UDPPacket.buildFragments(srcIP: localIP, srcPort: localPort, dstIP: pcscfIP, dstPort: remotePort, payload: sipData)
         }
@@ -407,7 +412,7 @@ final class IMSClient {
         let outerNH: UInt8 = useIPv6 ? 41 : 4
         let frags: [Data]
         if useIPv6 {
-            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1280)
+            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1200)
         } else {
             guard let rawIP = IPv4UDPPacket.buildRawIPv4(srcIP: localIP, dstIP: pcscfIP, proto: 50, payload: gmESP) else {
                 throw IMSClientError.missingConfig("构造 Gm IPsec IPv4 包失败")
@@ -541,9 +546,29 @@ final class IMSClient {
 
     private func parseDigestParams(_ header: String) -> [String: String] {
         var result: [String: String] = [:]
-        let cleaned = header.replacingOccurrences(of: "Digest ", with: "")
-        let pairs = cleaned.split(separator: ",")
-        for rawPair in pairs {
+        let trimmed = header.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned: String
+        if trimmed.lowercased().hasPrefix("digest ") {
+            cleaned = String(trimmed.dropFirst(7))
+        } else {
+            cleaned = trimmed
+        }
+        // Split on commas outside double quotes
+        var parts: [String] = []
+        var current = ""
+        var inQuotes = false
+        for ch in cleaned {
+            if ch == "\"" { inQuotes.toggle() }
+            if ch == "," && !inQuotes {
+                parts.append(current)
+                current = ""
+            } else {
+                current.append(ch)
+            }
+        }
+        if !current.isEmpty { parts.append(current) }
+
+        for rawPair in parts {
             let pair = rawPair.trimmingCharacters(in: .whitespaces)
             guard let eq = pair.firstIndex(of: "=") else { continue }
             let key = pair[..<eq].trimmingCharacters(in: .whitespaces).lowercased()
