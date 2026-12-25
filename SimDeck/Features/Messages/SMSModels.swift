@@ -13,6 +13,7 @@ struct SMSMessage: Identifiable, Codable, Equatable {
     let timestamp: Date
     var status: String
     var plmn: String
+    var recipient: String
 
     init(
         id: UUID = UUID(),
@@ -21,7 +22,8 @@ struct SMSMessage: Identifiable, Codable, Equatable {
         direction: SMSDirection,
         timestamp: Date = Date(),
         status: String,
-        plmn: String = ""
+        plmn: String = "",
+        recipient: String = ""
     ) {
         self.id = id
         self.peer = peer
@@ -30,14 +32,57 @@ struct SMSMessage: Identifiable, Codable, Equatable {
         self.timestamp = timestamp
         self.status = status
         self.plmn = plmn
+        self.recipient = recipient
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        peer = try c.decode(String.self, forKey: .peer)
+        body = try c.decode(String.self, forKey: .body)
+        direction = try c.decode(SMSDirection.self, forKey: .direction)
+        timestamp = try c.decode(Date.self, forKey: .timestamp)
+        status = try c.decode(String.self, forKey: .status)
+        plmn = try c.decodeIfPresent(String.self, forKey: .plmn) ?? ""
+        recipient = try c.decodeIfPresent(String.self, forKey: .recipient) ?? ""
+    }
+
+    var recipientDisplay: String {
+        let flag = Self.flagFor(plmn: plmn, number: recipient)
+        if !recipient.isEmpty {
+            return flag.isEmpty ? recipient : "\(flag) \(recipient)"
+        }
+        if !plmn.isEmpty {
+            return flag.isEmpty ? "PLMN \(plmn)" : "\(flag) PLMN \(plmn)"
+        }
+        return ""
+    }
+
+    static func flagFor(plmn: String, number: String) -> String {
+        if plmn.hasPrefix("262") || number.hasPrefix("+49") { return "🇩🇪" }
+        if plmn.hasPrefix("234") || number.hasPrefix("+44") { return "🇬🇧" }
+        if plmn.hasPrefix("515") || number.hasPrefix("+63") { return "🇵🇭" }
+        if plmn.hasPrefix("460") || number.hasPrefix("+86") { return "🇨🇳" }
+        if plmn.hasPrefix("454") || number.hasPrefix("+852") { return "🇭🇰" }
+        if plmn.hasPrefix("310") || plmn.hasPrefix("311") || number.hasPrefix("+1") { return "🇺🇸" }
+        return "📱"
     }
 }
 
 struct SMSConversation: Identifiable {
     let id: String
     let peer: String
+    let recipient: String
+    let plmn: String
     let latest: SMSMessage
     let messages: [SMSMessage]
+
+    var recipientDisplay: String {
+        let flag = SMSMessage.flagFor(plmn: plmn, number: recipient)
+        if !recipient.isEmpty { return "\(flag) \(recipient)" }
+        if !plmn.isEmpty { return "\(flag) PLMN \(plmn)" }
+        return ""
+    }
 }
 
 @MainActor
@@ -52,11 +97,16 @@ final class SMSStore: ObservableObject {
     }
 
     var conversations: [SMSConversation] {
-        let grouped = Dictionary(grouping: messages) { $0.peer }
-        return grouped.compactMap { peer, items in
+        let grouped = Dictionary(grouping: messages) { msg in
+            let lineKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
+            return "\(msg.peer)|\(lineKey)"
+        }
+        return grouped.compactMap { key, items in
             let sorted = items.sorted { $0.timestamp < $1.timestamp }
             guard let latest = sorted.last else { return nil }
-            return SMSConversation(id: peer, peer: peer, latest: latest, messages: sorted)
+            let recv = sorted.last(where: { !$0.recipient.isEmpty })?.recipient ?? latest.recipient
+            let plmn = sorted.last(where: { !$0.plmn.isEmpty })?.plmn ?? latest.plmn
+            return SMSConversation(id: key, peer: latest.peer, recipient: recv, plmn: plmn, latest: latest, messages: sorted)
         }
         .sorted { $0.latest.timestamp > $1.latest.timestamp }
     }
@@ -75,8 +125,11 @@ final class SMSStore: ObservableObject {
         save()
     }
 
-    func deleteConversation(peer: String) {
-        messages.removeAll { $0.peer == peer }
+    func deleteConversation(id: String) {
+        messages.removeAll { msg in
+            let lineKey = msg.recipient.isEmpty ? msg.plmn : msg.recipient
+            return "\(msg.peer)|\(lineKey)" == id
+        }
         save()
     }
 

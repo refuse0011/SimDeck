@@ -944,7 +944,7 @@ final class IMSClient: @unchecked Sendable {
                 if rp.mti == 0x01, let sms = SMSPDU.decodeDeliver(tpdu: rp.tpdu) {
                     log("📩 收到短信来自 \(sms.sender)：\(sms.text)")
                     onIncomingSMS?(sms.sender, sms.text)
-                    sendRPAck(msgRef: rp.msgRef)
+                    sendRPAck(msgRef: rp.msgRef, replyToHeader: headers["from"], callIDHeader: headers["call-id"])
                 }
             } else if contentType.contains("text/plain"), let text = String(data: bodyData, encoding: .utf8), !text.isEmpty {
                 let from = extractSIPUser(headers["from"]) ?? "未知号码"
@@ -971,26 +971,34 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
-    private func sendRPAck(msgRef: UInt8) {
+    private func sendRPAck(msgRef: UInt8, replyToHeader: String?, callIDHeader: String?) {
         let ack = SMSPDU.buildRPAckMS2Net(msgRef: msgRef)
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
         let viaPort = activeGm != nil ? clientPortS : localPort
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         let prefURI = preferredIdentityURI()
-        let reqURI = "sip:\(activeHomeDomain)"
-        let headerLines = [
+        let reqURI: String
+        if let from = replyToHeader, let l = from.firstIndex(of: "<"), let r = from.firstIndex(of: ">"), l < r {
+            reqURI = String(from[from.index(after: l)..<r])
+        } else {
+            reqURI = "sip:\(activeHomeDomain)"
+        }
+        var headerLines = [
             "MESSAGE \(reqURI) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
             "Max-Forwards: 70",
             "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
             "To: <\(reqURI)>",
-            "Call-ID: \(UUID().uuidString.lowercased())",
-            "CSeq: 1 MESSAGE",
+            "Call-ID: \(callIDHeader ?? UUID().uuidString.lowercased())",
+            "CSeq: 2 MESSAGE",
             "Content-Type: application/vnd.3gpp.sms",
-            "Content-Length: \(ack.count)",
-            "",
-            ""
+            "Content-Length: \(ack.count)"
         ]
+        if let sr = activeServiceRoute, !sr.isEmpty {
+            headerLines.append("Route: \(sr)")
+        }
+        headerLines.append("")
+        headerLines.append("")
         var packet = Data(headerLines.joined(separator: "\r\n").utf8)
         packet.append(ack)
         Task {

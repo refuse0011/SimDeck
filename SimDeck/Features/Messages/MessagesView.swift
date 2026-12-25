@@ -24,7 +24,9 @@ struct MessagesView: View {
                             Text(isVoWiFiReady ? "VoWiFi 已就绪 · 可收发短信" : "VoWiFi 未连接")
                                 .font(.subheadline.weight(.medium))
                             Text(isVoWiFiReady
-                                 ? "已开启 \(max(10, voWiFiManager.keepaliveSeconds))s NAT-T 保活与 SMS over IP 监听"
+                                 ? (voWiFiManager.currentPhoneNumber.isEmpty
+                                    ? "已开启 \(max(10, voWiFiManager.keepaliveSeconds))s 保活与 SMS over IP 监听"
+                                    : "当前监听号码：\(voWiFiManager.currentPhoneNumber)（\(max(10, voWiFiManager.keepaliveSeconds))s 保活）")
                                  : "请先在「读卡器」页开启 Wi-Fi 通话开关")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -44,7 +46,13 @@ struct MessagesView: View {
                     } else {
                         ForEach(smsStore.conversations) { conv in
                             NavigationLink {
-                                SMSThreadView(peer: conv.peer, voWiFiManager: voWiFiManager, smsStore: smsStore)
+                                SMSThreadView(
+                                    peer: conv.peer,
+                                    recipient: conv.recipient,
+                                    recipientDisplay: conv.recipientDisplay,
+                                    voWiFiManager: voWiFiManager,
+                                    smsStore: smsStore
+                                )
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     HStack {
@@ -55,6 +63,15 @@ struct MessagesView: View {
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
+                                    if !conv.recipientDisplay.isEmpty {
+                                        Text("收信号码：\(conv.recipientDisplay)")
+                                            .font(.caption2.weight(.medium))
+                                            .foregroundStyle(.blue)
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.blue.opacity(0.10))
+                                            .clipShape(Capsule())
+                                    }
                                     Text(conv.latest.body)
                                         .font(.subheadline)
                                         .foregroundStyle(.secondary)
@@ -64,7 +81,7 @@ struct MessagesView: View {
                             }
                             .swipeActions {
                                 Button(role: .destructive) {
-                                    smsStore.deleteConversation(peer: conv.peer)
+                                    smsStore.deleteConversation(id: conv.id)
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
@@ -135,18 +152,33 @@ struct MessagesView: View {
 
 private struct SMSThreadView: View {
     let peer: String
+    let recipient: String
+    let recipientDisplay: String
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
     @State private var replyText = ""
 
     private var threadMessages: [SMSMessage] {
         smsStore.messages
-            .filter { $0.peer == peer }
+            .filter { $0.peer == peer && ($0.recipient == recipient || recipient.isEmpty) }
             .sorted { $0.timestamp < $1.timestamp }
     }
 
     var body: some View {
         VStack(spacing: 0) {
+            if !recipientDisplay.isEmpty {
+                HStack {
+                    Image(systemName: "simcard")
+                        .font(.caption)
+                    Text("接收/发送号码：\(recipientDisplay)")
+                        .font(.caption.weight(.medium))
+                    Spacer()
+                }
+                .foregroundStyle(.blue)
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.blue.opacity(0.08))
+            }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 10) {

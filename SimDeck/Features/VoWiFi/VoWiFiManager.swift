@@ -25,6 +25,7 @@ final class VoWiFiManager: ObservableObject {
     @Published private(set) var logs: [String] = []
 
     let smsStore = SMSStore()
+    @Published private(set) var currentPhoneNumber: String = ""
     private var activeSession: IKEv2Session?
     private var activeIMSClient: IMSClient?
     private var keepaliveTask: Task<Void, Never>?
@@ -235,6 +236,7 @@ final class VoWiFiManager: ObservableObject {
                     self.imsRegistration = reg
                     self.activeIMSClient = ims
                     self.currentPLMN = identity.plmn
+                    self.currentPhoneNumber = Self.extractPhoneNumber(from: reg.associatedURI)
                     self.completedStageIndex = VoWiFiStage.ready.rawValue
                     self.activeStage = nil
                     let uriPart = reg.associatedURI.map { " · \($0)" } ?? ""
@@ -250,7 +252,8 @@ final class VoWiFiManager: ObservableObject {
                                 body: text,
                                 direction: .incoming,
                                 status: "已收到",
-                                plmn: self.currentPLMN
+                                plmn: self.currentPLMN,
+                                recipient: self.currentPhoneNumber
                             ))
                         }
                     }
@@ -313,7 +316,8 @@ final class VoWiFiManager: ObservableObject {
             body: cleanText,
             direction: .outgoing,
             status: "发送中…",
-            plmn: currentPLMN
+            plmn: currentPLMN,
+            recipient: currentPhoneNumber
         )
         smsStore.append(msg)
 
@@ -340,6 +344,8 @@ final class VoWiFiManager: ObservableObject {
         activeSession = nil
         espTunnel = nil
         imsRegistration = nil
+        currentPhoneNumber = ""
+        currentPLMN = ""
         isEnabled = false
         isRunning = false
         activeStage = nil
@@ -359,6 +365,23 @@ final class VoWiFiManager: ObservableObject {
     private func maskIMSI(_ imsi: String) -> String {
         guard imsi.count >= 6 else { return imsi }
         return "\(imsi.prefix(5))••••\(imsi.suffix(3))"
+    }
+
+    private static func extractPhoneNumber(from associatedURI: String?) -> String {
+        guard let associatedURI else { return "" }
+        for part in associatedURI.split(separator: ",") {
+            let s = part.trimmingCharacters(in: .whitespaces)
+            guard let l = s.firstIndex(of: "<"), let r = s.firstIndex(of: ">"), l < r else { continue }
+            let uri = String(s[s.index(after: l)..<r])
+            let lower = uri.lowercased()
+            if lower.hasPrefix("tel:") {
+                return String(uri.dropFirst(4))
+            }
+            if lower.hasPrefix("sip:+"), let at = uri.firstIndex(of: "@") {
+                return String(uri[uri.index(uri.startIndex, offsetBy: 4)..<at])
+            }
+        }
+        return ""
     }
 
     private static func timestamp() -> String {
