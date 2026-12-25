@@ -3,13 +3,29 @@ name: Build Unsigned iOS IPA
 on:
   push:
     branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+    paths-ignore:
+      - '**.md'
+      - 'docs/**'
+      - '.gitignore'
   workflow_dispatch:
+    inputs:
+      runner:
+        description: '选择 macOS Runner（拥堵时可手动切换）'
+        type: choice
+        default: 'macos-15'
+        options:
+          - 'macos-15'
+          - 'macos-26'
+          - 'macos-15-intel'
+          - 'macos-26-intel'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-ipa:
-    runs-on: macos-26
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
     timeout-minutes: 30
 
     steps:
@@ -18,11 +34,23 @@ jobs:
 
       - name: Select Xcode
         run: |
+          set -euo pipefail
           echo "Available Xcode versions:"
           ls -d /Applications/Xcode*.app || true
+
+          # 优先选用最新的正式版 Xcode 26.x，保持与 macos-26 环境一致；没有则回退默认版本
+          XCODE_26=$(ls -d /Applications/Xcode_26*.app 2>/dev/null | grep -vi beta | sort -V | tail -n 1 || true)
+          if [ -n "$XCODE_26" ]; then
+            echo "Selecting $XCODE_26"
+            sudo xcode-select -s "$XCODE_26/Contents/Developer"
+          fi
           xcodebuild -version
 
       - name: Install XcodeGen
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: |
           if ! command -v xcodegen >/dev/null 2>&1; then
             brew install xcodegen
@@ -34,6 +62,8 @@ jobs:
 
       - name: Build unsigned Release app
         run: |
+          set -o pipefail
+          FORMATTER=$(command -v xcbeautify || echo "cat")
           xcodebuild \
             -project SimDeck.xcodeproj \
             -scheme SimDeck \
@@ -41,21 +71,24 @@ jobs:
             -sdk iphoneos \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build/DerivedData \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            build
+            build | "$FORMATTER"
 
       - name: Package unsigned IPA
         run: |
+          set -euo pipefail
           APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/SimDeck.app"
           test -d "$APP_PATH"
+          rm -rf build/ipa build/SimDeck-unsigned.ipa
           mkdir -p build/ipa/Payload
           cp -R "$APP_PATH" build/ipa/Payload/
-          cd build/ipa
-          zip -r9 ../SimDeck-unsigned.ipa Payload
-          cd ../..
+          (cd build/ipa && zip -rq ../SimDeck-unsigned.ipa Payload)
           ls -lh build/SimDeck-unsigned.ipa
           shasum -a 256 build/SimDeck-unsigned.ipa
 
