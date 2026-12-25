@@ -40,24 +40,19 @@ struct VoWiFiView: View {
 
                 Section("IKEv2 + EAP-AKA 真鉴权与 ESP 隧道") {
                     Button {
-                        if voWiFiManager.isEnabled {
-                            voWiFiManager.stop()
-                        } else {
-                            Task {
-                                await voWiFiManager.startHandshake(
-                                    identity: usbReader.usimIdentity,
-                                    usimAuth: { rand, autn in
-                                        try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
-                                    }
-                                )
+                        voWiFiManager.toggle(
+                            enabled: !(voWiFiManager.isEnabled || voWiFiManager.isRunning),
+                            identity: usbReader.usimIdentity,
+                            usimAuth: { rand, autn in
+                                try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
                             }
-                        }
+                        )
                     } label: {
                         HStack {
                             Spacer()
                             if voWiFiManager.isRunning {
                                 ProgressView().padding(.trailing, 6)
-                                Text("正在建立 EAP-AKA / ESP 隧道…")
+                                Text("点击立即停止")
                             } else {
                                 Text(voWiFiManager.isEnabled ? "断开隧道" : "拉起 Wi-Fi 通话 (EAP-AKA + ESP)")
                                     .fontWeight(.semibold)
@@ -65,7 +60,7 @@ struct VoWiFiView: View {
                             Spacer()
                         }
                     }
-                    .disabled(voWiFiManager.isRunning || usbReader.usimIdentity == nil)
+                    .disabled(!voWiFiManager.isEnabled && !voWiFiManager.isRunning && usbReader.usimIdentity == nil)
 
                     Text(voWiFiManager.statusSummary)
                         .font(.footnote)

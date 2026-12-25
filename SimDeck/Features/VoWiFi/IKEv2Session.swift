@@ -378,6 +378,60 @@ final class IKEv2Session {
         )
     }
 
+    func sendESPPackets(tunnel: UserspaceESPTunnel, ipPackets: [Data], label: String) async throws {
+        guard let conn = self.connection else {
+            throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
+        }
+        for (i, pkt) in ipPackets.enumerated() {
+            let espOut = try tunnel.encapsulate(ipPacket: pkt, nextHeader: 4)
+            log("   [ESP TX \(i + 1)/\(ipPackets.count)] \(label) raw=\(pkt.count)B esp=\(espOut.count)B")
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                conn.send(content: espOut, completion: .contentProcessed { err in
+                    if let err { cont.resume(throwing: err) }
+                    else { cont.resume() }
+                })
+            }
+        }
+    }
+
+    func receiveESPPacket(tunnel: UserspaceESPTunnel, label: String, timeout: Double = 6.0) async throws -> Data {
+        guard let conn = self.connection else {
+            throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")
+        }
+        let espIn = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Data, Error>) in
+            let lock = NSLock()
+            var done = false
+            @Sendable func finish(_ res: Result<Data, Error>) {
+                lock.lock(); defer { lock.unlock() }
+                guard !done else { return }
+                done = true
+                cont.resume(with: res)
+            }
+            queue.asyncAfter(deadline: .now() + timeout) {
+                finish(.failure(IKEv2SessionError.timeout("\(label) (无回包)")))
+            }
+            @Sendable func readNext() {
+                conn.receiveMessage { data, _, _, recvErr in
+                    if let recvErr { finish(.failure(recvErr)); return }
+                    guard let data else {
+                        finish(.failure(IKEv2SessionError.invalidResponse("收到空 ESP 响应")))
+                        return
+                    }
+                    if data.count <= 1 || (data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0])) {
+                        readNext()
+                        return
+                    }
+                    self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
+                    finish(.success(data))
+                }
+            }
+            readNext()
+        }
+        let decapped = try tunnel.decapsulate(espPacket: espIn)
+        log("   [ESP OK] decap=\(decapped.payload.count)B nextHdr=\(decapped.nextHeader)")
+        return decapped.payload
+    }
+
     func exchangeESP(tunnel: UserspaceESPTunnel, ipPacket: Data, label: String, timeout: Double = 6.0) async throws -> Data {
         guard let conn = self.connection else {
             throw IKEv2SessionError.invalidResponse("ESP UDP 通道已关闭")

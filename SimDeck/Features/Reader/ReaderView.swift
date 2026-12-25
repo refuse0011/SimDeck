@@ -294,24 +294,19 @@ struct ReaderView: View {
                         .foregroundStyle(.secondary)
                 }
                 Toggle("", isOn: Binding(
-                    get: { voWiFiManager.isEnabled },
+                    get: { voWiFiManager.isEnabled || voWiFiManager.isRunning },
                     set: { newVal in
-                        if newVal {
-                            Task {
-                                await voWiFiManager.startHandshake(
-                                    identity: usbReader.usimIdentity,
-                                    usimAuth: { rand, autn in
-                                        try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
-                                    }
-                                )
+                        voWiFiManager.toggle(
+                            enabled: newVal,
+                            identity: usbReader.usimIdentity,
+                            usimAuth: { rand, autn in
+                                try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
                             }
-                        } else {
-                            voWiFiManager.stop()
-                        }
+                        )
                     }
                 ))
                 .labelsHidden()
-                .disabled(voWiFiManager.isRunning || usbReader.usimIdentity == nil)
+                .disabled(!voWiFiManager.isEnabled && !voWiFiManager.isRunning && usbReader.usimIdentity == nil)
             }
 
             HStack(spacing: 0) {

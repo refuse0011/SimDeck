@@ -21,6 +21,22 @@ final class VoWiFiManager: ObservableObject {
     @Published private(set) var logs: [String] = []
 
     private var activeSession: IKEv2Session?
+    private var handshakeTask: Task<Void, Never>?
+
+    func toggle(
+        enabled: Bool,
+        identity: USIMIdentity?,
+        usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult
+    ) {
+        if enabled {
+            handshakeTask?.cancel()
+            handshakeTask = Task {
+                await startHandshake(identity: identity, usimAuth: usimAuth)
+            }
+        } else {
+            stop()
+        }
+    }
 
     func effectiveEPDGHost(for identity: USIMIdentity?) -> String {
         let override = customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -150,6 +166,9 @@ final class VoWiFiManager: ObservableObject {
                 return
             } catch {
                 session.close()
+                if Task.isCancelled || !self.isEnabled {
+                    return
+                }
                 lastError = error
                 let desc = error.localizedDescription
                 log("⚠️ UDP/\(port) 失败：\(desc)")
@@ -171,6 +190,8 @@ final class VoWiFiManager: ObservableObject {
     }
 
     func stop() {
+        handshakeTask?.cancel()
+        handshakeTask = nil
         activeSession?.close()
         activeSession = nil
         espTunnel = nil
@@ -180,7 +201,7 @@ final class VoWiFiManager: ObservableObject {
         activeStage = nil
         failedStage = nil
         statusSummary = "已停止"
-        logs.append("[\(Self.timestamp())] 已断开 VoWiFi 会话")
+        logs.append("[\(Self.timestamp())] 已手动断开 VoWiFi 会话")
     }
 
     func formattedLogs() -> String {
