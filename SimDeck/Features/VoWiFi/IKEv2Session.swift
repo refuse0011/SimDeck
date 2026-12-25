@@ -100,10 +100,11 @@ final class IKEv2Session {
         var activeDHGroup: UInt16 = 19
         var priv256: P256.KeyAgreement.PrivateKey? = privKey
         var priv384: P384.KeyAgreement.PrivateKey? = nil
+        var privMODP: MODPDHKeyPair? = nil
 
         var payloads = parsePayloads(from: finalSAInitResp)
 
-        // If ePDG replies INVALID_KE_PAYLOAD asking for DH Group 20 (ECP-384), retry automatically
+        // If ePDG replies INVALID_KE_PAYLOAD asking for DH Group 2, 5, 14, or 20, retry automatically!
         if let invalidKE = payloads.first(where: { $0.type == 41 && $0.body.count >= 6 && readUInt16($0.body, at: 2) == 17 }) {
             let wantedDH = readUInt16(invalidKE.body, at: 4)
             log("ℹ️ ePDG 要求切换 DH Group \(wantedDH)")
@@ -116,6 +117,20 @@ final class IKEv2Session {
                 initRequestBytes = retryPkt
                 log("→ 自动重试 IKE_SA_INIT (DH Group 20 / ECP-384)…")
                 finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(DH20)")
+                initResponseBytes = finalSAInitResp
+                spiR = finalSAInitResp.subdata(in: 8..<16)
+                payloads = parsePayloads(from: finalSAInitResp)
+            } else if wantedDH == 2 || wantedDH == 5 || wantedDH == 14 {
+                guard let kp = MODPDHKeyPair.generate(group: wantedDH) else {
+                    throw IKEv2SessionError.invalidResponse("生成 DH Group \(wantedDH) 密钥失败")
+                }
+                privMODP = kp
+                priv256 = nil
+                activeDHGroup = wantedDH
+                let retryPkt = buildSAInitRequest(publicKeyXY: kp.publicKeyBytes, dhGroup: wantedDH)
+                initRequestBytes = retryPkt
+                log("→ 自动重试 IKE_SA_INIT (DH Group \(wantedDH) / MODP-\(kp.byteLength * 8))…")
+                finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(DH\(wantedDH))")
                 initResponseBytes = finalSAInitResp
                 spiR = finalSAInitResp.subdata(in: 8..<16)
                 payloads = parsePayloads(from: finalSAInitResp)
@@ -151,8 +166,10 @@ final class IKEv2Session {
         } else if activeDHGroup == 20, dhGroup == 20, peerPubRaw.count == 96, let pk = priv384 {
             let peerPub = try P384.KeyAgreement.PublicKey(rawRepresentation: peerPubRaw)
             sharedBytes = try pk.sharedSecretFromKeyAgreement(with: peerPub).withUnsafeBytes { Data($0) }
+        } else if let kp = privMODP, activeDHGroup == dhGroup {
+            sharedBytes = kp.computeSharedSecret(peerPublicBytes: peerPubRaw)
         } else {
-            throw IKEv2SessionError.invalidResponse("ePDG 返回 DH Group \(dhGroup) (长度 \(peerPubRaw.count)B)，当前仅完成 ECP-256(19)/ECP-384(20)")
+            throw IKEv2SessionError.invalidResponse("ePDG 返回 DH Group \(dhGroup) (长度 \(peerPubRaw.count)B)，与请求不匹配")
         }
 
         guard let saPayload = payloads.first(where: { $0.type == 33 }) else {
