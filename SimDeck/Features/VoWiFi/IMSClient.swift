@@ -368,7 +368,7 @@ final class IMSClient {
             guard let udp = IPv6UDPPacket.buildUDP(srcIP: localIP, srcPort: localPort, dstIP: pcscfIP, dstPort: remotePort, payload: sipData) else {
                 throw IMSClientError.missingConfig("构造 IPv6/UDP 包失败")
             }
-            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 17, payload: udp, maxPacketBytes: 1200)
+            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 17, payload: udp, maxPacketBytes: 1280)
         } else {
             frags = IPv4UDPPacket.buildFragments(srcIP: localIP, srcPort: localPort, dstIP: pcscfIP, dstPort: remotePort, payload: sipData)
         }
@@ -412,7 +412,7 @@ final class IMSClient {
         let outerNH: UInt8 = useIPv6 ? 41 : 4
         let frags: [Data]
         if useIPv6 {
-            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1200)
+            frags = IPv6UDPPacket.buildFragments(srcIP: localIP, dstIP: pcscfIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1280)
         } else {
             guard let rawIP = IPv4UDPPacket.buildRawIPv4(srcIP: localIP, dstIP: pcscfIP, proto: 50, payload: gmESP) else {
                 throw IMSClientError.missingConfig("构造 Gm IPsec IPv4 包失败")
@@ -459,7 +459,7 @@ final class IMSClient {
         securityVerify: String?
     ) -> String {
         let hostToken = useIPv6 ? "[\(localIP)]" : localIP
-        let branch = "z9hG4bK-\(UUID().uuidString.prefix(12).lowercased())"
+        let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
         var lines = [
             "REGISTER sip:\(homeDomain) SIP/2.0",
             "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
@@ -470,11 +470,10 @@ final class IMSClient {
             "CSeq: \(cseq) REGISTER",
             "Contact: <sip:\(identity.imsi)@\(hostToken):\(contactPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\";+g.3gpp.smsip",
             "Expires: 3600",
-            "Supported: path, gruu, sec-agree",
+            "Supported: sec-agree",
             "Require: sec-agree",
             "Proxy-Require: sec-agree",
             "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=000000000000",
-            "User-Agent: SimDeck-IMS/1.0",
             "Authorization: \(authHeader)"
         ]
         if let securityClient {
@@ -533,12 +532,19 @@ final class IMSClient {
             if parts.count >= 3 { reason = String(parts[2]) }
         }
         var headers: [String: String] = [:]
+        var lastKey: String?
         for line in lines.dropFirst() {
             if line.isEmpty { break }
+            // RFC 3261 §7.3.1: unfold multi-line SIP headers starting with SP/HTAB
+            if (line.hasPrefix(" ") || line.hasPrefix("\t")), let key = lastKey {
+                headers[key] = (headers[key] ?? "") + " " + line.trimmingCharacters(in: .whitespaces)
+                continue
+            }
             if let colon = line.firstIndex(of: ":") {
                 let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 headers[k] = v
+                lastKey = k
             }
         }
         return (code, reason, headers)
