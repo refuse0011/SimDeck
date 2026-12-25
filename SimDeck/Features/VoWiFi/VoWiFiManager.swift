@@ -9,21 +9,11 @@ final class VoWiFiManager: ObservableObject {
     @Published private(set) var failedStage: VoWiFiStage?
     @Published var customEPDGOverride = ""
     @Published private(set) var resolvedResult: EPDGResolveResult?
-    @Published private(set) var ikeResult: IKEv2InitProbeResult?
+    @Published private(set) var espTunnel: UserspaceESPTunnel?
     @Published private(set) var statusSummary: String = "未启动"
     @Published private(set) var logs: [String] = []
 
-    func reset() {
-        isEnabled = false
-        isRunning = false
-        completedStageIndex = -1
-        activeStage = nil
-        failedStage = nil
-        resolvedResult = nil
-        ikeResult = nil
-        statusSummary = "未启动"
-        logs = []
-    }
+    private var activeSession: IKEv2Session?
 
     func effectiveEPDGHost(for identity: USIMIdentity?) -> String {
         let override = customEPDGOverride.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -31,7 +21,10 @@ final class VoWiFiManager: ObservableObject {
         return identity?.defaultEPDGHost ?? ""
     }
 
-    func startHandshake(identity: USIMIdentity?) async {
+    func startHandshake(
+        identity: USIMIdentity?,
+        usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult
+    ) async {
         guard !isRunning else { return }
         guard let identity else {
             isEnabled = false
@@ -45,12 +38,14 @@ final class VoWiFiManager: ObservableObject {
         completedStageIndex = -1
         failedStage = nil
         resolvedResult = nil
-        ikeResult = nil
+        espTunnel = nil
         logs = []
 
         func log(_ msg: String) {
-            let ts = Self.timestamp()
-            logs.append("[\(ts)] \(msg)")
+            let line = "[\(Self.timestamp())] \(msg)"
+            Task { @MainActor in
+                self.logs.append(line)
+            }
         }
 
         defer { isRunning = false }
@@ -61,14 +56,14 @@ final class VoWiFiManager: ObservableObject {
         statusSummary = "正在解析 ePDG: \(targetHost)…"
         log("IMSI: \(maskIMSI(identity.imsi))  PLMN: \(identity.plmn)")
         log("NAI: \(identity.eapAKANAI)")
-        log("1/6 DNS 解析 \(targetHost)…")
+        log("1/4 DNS 解析 \(targetHost)…")
 
         let resolved: EPDGResolveResult
         do {
             resolved = try await EPDGResolver.resolve(host: targetHost)
             resolvedResult = resolved
             completedStageIndex = VoWiFiStage.resolve.rawValue
-            log("✅ 解析成功 (\(resolved.latencyMs) ms): \(resolved.allAddresses.joined(separator: ", "))")
+            log("✅ DNS 成功 (\(resolved.latencyMs) ms): \(resolved.allAddresses.joined(separator: ", "))")
         } catch {
             failedStage = .resolve
             activeStage = nil
@@ -78,7 +73,6 @@ final class VoWiFiManager: ObservableObject {
             return
         }
 
-        // Stage 2: IKEv2 SA_INIT reachability probe (try UDP/4500 NAT-T first, then UDP/500)
         guard let primaryIP = resolved.primaryAddress else {
             failedStage = .ike
             activeStage = nil
@@ -87,53 +81,70 @@ final class VoWiFiManager: ObservableObject {
             return
         }
 
+        // Stages 2-4: Real IKEv2 (ECP-256) + USIM EAP-AKA (00 88 00 81) + ESP Tunnel
         activeStage = .ike
-        statusSummary = "正在探测 ePDG IKEv2 (\(primaryIP))…"
-        log("2/6 发送 RFC 7296 IKE_SA_INIT 探测至 \(primaryIP):4500 (NAT-T)…")
+        statusSummary = "正在建立 IKEv2 + EAP-AKA 鉴权隧道…"
 
-        do {
-            let probe = try await IKEv2Probe.sendSAInitProbe(to: primaryIP, port: 4500, timeoutSeconds: 4.5)
-            ikeResult = probe
-            completedStageIndex = VoWiFiStage.ike.rawValue
-            log("✅ UDP/4500 收到响应 (\(probe.latencyMs) ms): SPIr=\(probe.responderSPI) exch=\(probe.exchangeType) next=\(probe.nextPayload) len=\(probe.responseBytes)B")
-            if let notify = probe.notifySummary {
-                log("   Notify: \(notify)")
-            }
-            log("   Raw: \(probe.rawPreviewHex)")
-        } catch {
-            log("ℹ️ UDP/4500 未响应（\(error.localizedDescription)），回退探测 UDP/500…")
+        let portsToTry: [UInt16] = [4500, 500]
+        var lastError: Error?
+
+        for port in portsToTry {
+            let session = IKEv2Session(
+                serverIP: primaryIP,
+                port: port,
+                identity: identity,
+                usimAuth: { rand, autn in
+                    await MainActor.run {
+                        self.completedStageIndex = max(self.completedStageIndex, VoWiFiStage.ike.rawValue)
+                        self.activeStage = .auth
+                        self.statusSummary = "正在通过 USB 读卡器执行 USIM EAP-AKA 鉴权…"
+                    }
+                    return try await usimAuth(rand, autn)
+                },
+                log: log
+            )
+            self.activeSession = session
+
             do {
-                let probe = try await IKEv2Probe.sendSAInitProbe(to: primaryIP, port: 500, timeoutSeconds: 4.5)
-                ikeResult = probe
-                completedStageIndex = VoWiFiStage.ike.rawValue
-                log("✅ UDP/500 收到响应 (\(probe.latencyMs) ms): SPIr=\(probe.responderSPI) exch=\(probe.exchangeType) next=\(probe.nextPayload) len=\(probe.responseBytes)B")
-                if let notify = probe.notifySummary {
-                    log("   Notify: \(notify)")
-                }
-                log("   Raw: \(probe.rawPreviewHex)")
-            } catch {
-                failedStage = .ike
-                activeStage = nil
-                isEnabled = false
-                statusSummary = "ePDG IKEv2 探测无响应（请检查当前网络/VPN 是否阻断 UDP 500/4500）"
-                log("❌ UDP/500 失败：\(error.localizedDescription)")
+                let tunnel = try await session.establishTunnel()
+                self.espTunnel = tunnel
+                self.completedStageIndex = VoWiFiStage.tunnel.rawValue
+                self.activeStage = nil
+                self.statusSummary = "ESP 隧道已建立！内网 IP: \(tunnel.innerIPv4.isEmpty ? "已分配" : tunnel.innerIPv4)"
+                log("下一步：在 ESP 隧道内向 P-CSCF (\(tunnel.pcscfAddresses.joined(separator: ", "))) 发起 SIP REGISTER / SMS。")
                 return
+            } catch {
+                session.close()
+                lastError = error
+                let desc = error.localizedDescription
+                log("⚠️ UDP/\(port) 失败：\(desc)")
+
+                // If ePDG explicitly answered with a protocol/auth/DH error, don't waste time retrying port 500
+                if desc.contains("ePDG 拒绝") || desc.contains("DH Group") || desc.contains("EAP-AKA") || desc.contains("AUTHENTICATION_FAILED") {
+                    break
+                }
             }
         }
 
-        // Stages 3..6 are upcoming milestones
+        activeSession = nil
         activeStage = nil
-        statusSummary = "阶段 1 完成：ePDG 解析与 IKEv2 链路已通（下一步接入 EAP-AKA 双向密钥派生与 ESP 隧道）"
-        log("下一步：在当前 IKEv2 通道上接入 DH 密钥派生 + USIM EAP-AKA (00 88 00 81) + 用户态 ESP 隧道 + SIP REGISTER。")
+        isEnabled = false
+        failedStage = (completedStageIndex >= VoWiFiStage.ike.rawValue) ? .auth : .ike
+        let finalMsg = lastError?.localizedDescription ?? "IKEv2/EAP-AKA 隧道建立失败"
+        statusSummary = finalMsg
+        log("❌ 最终失败：\(finalMsg)")
     }
 
     func stop() {
+        activeSession?.close()
+        activeSession = nil
+        espTunnel = nil
         isEnabled = false
         isRunning = false
         activeStage = nil
         failedStage = nil
         statusSummary = "已停止"
-        logs.append("[\(Self.timestamp())] 已停止 VoWiFi 会话")
+        logs.append("[\(Self.timestamp())] 已断开 VoWiFi 会话")
     }
 
     func formattedLogs() -> String {

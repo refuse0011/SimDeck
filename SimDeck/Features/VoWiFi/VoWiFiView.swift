@@ -38,13 +38,18 @@ struct VoWiFiView: View {
                         .font(.footnote.monospaced())
                 }
 
-                Section("阶段 1：ePDG 解析与 IKEv2 链路探测") {
+                Section("IKEv2 + EAP-AKA 真鉴权与 ESP 隧道") {
                     Button {
                         if voWiFiManager.isEnabled {
                             voWiFiManager.stop()
                         } else {
                             Task {
-                                await voWiFiManager.startHandshake(identity: usbReader.usimIdentity)
+                                await voWiFiManager.startHandshake(
+                                    identity: usbReader.usimIdentity,
+                                    usimAuth: { rand, autn in
+                                        try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
+                                    }
+                                )
                             }
                         }
                     } label: {
@@ -52,9 +57,9 @@ struct VoWiFiView: View {
                             Spacer()
                             if voWiFiManager.isRunning {
                                 ProgressView().padding(.trailing, 6)
-                                Text("正在探测 ePDG…")
+                                Text("正在建立 EAP-AKA / ESP 隧道…")
                             } else {
-                                Text(voWiFiManager.isEnabled ? "停止探测" : "开始 ePDG 解析与 IKEv2 探测")
+                                Text(voWiFiManager.isEnabled ? "断开隧道" : "拉起 Wi-Fi 通话 (EAP-AKA + ESP)")
                                     .fontWeight(.semibold)
                             }
                             Spacer()
@@ -76,12 +81,10 @@ struct VoWiFiView: View {
                         }
                     }
 
-                    if let ike = voWiFiManager.ikeResult {
-                        LabeledContent("IKEv2 端口", value: "UDP \(ike.port)")
-                        LabeledContent("响应延迟", value: "\(ike.latencyMs) ms")
-                        LabeledContent("Responder SPI", value: ike.responderSPI)
-                            .font(.caption.monospaced())
-                        LabeledContent("响应长度", value: "\(ike.responseBytes) B")
+                    if let tunnel = voWiFiManager.espTunnel {
+                        LabeledContent("内网 IPv4", value: tunnel.innerIPv4.isEmpty ? "—" : tunnel.innerIPv4)
+                        LabeledContent("P-CSCF", value: tunnel.pcscfAddresses.isEmpty ? "—" : tunnel.pcscfAddresses.joined(separator: ", "))
+                        LabeledContent("DNS", value: tunnel.dnsAddresses.isEmpty ? "—" : tunnel.dnsAddresses.joined(separator: ", "))
                     }
                 }
 
@@ -111,11 +114,13 @@ struct VoWiFiView: View {
                 }
 
                 Section("后续里程碑") {
-                    Label("阶段 1：ePDG DNS 解析 + RFC 7296 IKE_SA_INIT 探测", systemImage: "checkmark.circle.fill")
+                    Label("阶段 1：ePDG DNS 解析 + RFC 7296 IKE_SA_INIT", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                    Label("阶段 2：DH 密钥派生 + USIM EAP-AKA (00 88 00 81) 鉴权", systemImage: "key.horizontal")
-                    Label("阶段 3：用户态 IPsec ESP 隧道（免 VPN 权限）", systemImage: "lock.shield")
-                    Label("阶段 4：SIP REGISTER 与 SMS over IP 收发", systemImage: "message")
+                    Label("阶段 2：DH (ECP-256) + USIM EAP-AKA (00 88 00 81) 鉴权", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Label("阶段 3：用户态 IPsec ESP 隧道（免 VPN 权限）", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Label("阶段 4：ESP 内 SIP REGISTER 与 SMS over IP 收发", systemImage: "message")
                 }
             }
             .navigationTitle("VoWiFi")

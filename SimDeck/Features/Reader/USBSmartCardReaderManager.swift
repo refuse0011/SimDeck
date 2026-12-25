@@ -617,6 +617,52 @@ final class USBSmartCardReaderManager: ObservableObject {
         return data
     }
 
+    // MARK: - USIM EAP-AKA AUTHENTICATE APDU (00 88 00 81)
+
+    func performUSIMAuthenticate(rand: Data, autn: Data) async throws -> USIMAuthResult {
+        guard let slotName = connectedSlotName ?? slots.first?.name else {
+            throw EUICCError.slotUnavailable
+        }
+        return try await withCardSession(slotName: slotName) { card, _ in
+            let sel = try await Self.transmit(
+                card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x04, data: Self.usimAID, le: nil
+            )
+            guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
+                throw EUICCError.apduError(sel.sw)
+            }
+
+            var payload = Data([UInt8(rand.count)])
+            payload.append(rand)
+            payload.append(UInt8(autn.count))
+            payload.append(autn)
+
+            let resp = try await Self.transmit(
+                card: card, cla: 0x00, ins: 0x88, p1: 0x00, p2: 0x81, data: payload, le: 0
+            )
+            guard resp.sw == 0x9000, let tag = resp.data.first else {
+                throw EUICCError.apduError(resp.sw)
+            }
+
+            if tag == 0xDB {
+                var idx = 1
+                guard idx < resp.data.count else { throw EUICCError.es10Error("USIM AUTH 响应截断") }
+                let resLen = Int(resp.data[idx]); idx += 1
+                let res = resp.data.subdata(in: idx..<(idx + resLen)); idx += resLen
+                let ckLen = Int(resp.data[idx]); idx += 1
+                let ck = resp.data.subdata(in: idx..<(idx + ckLen)); idx += ckLen
+                let ikLen = Int(resp.data[idx]); idx += 1
+                let ik = resp.data.subdata(in: idx..<(idx + ikLen))
+                return .success(res: res, ck: ck, ik: ik)
+            } else if tag == 0xDC {
+                let autsLen = Int(resp.data[1])
+                let auts = resp.data.subdata(in: 2..<(2 + autsLen))
+                return .syncFailure(auts: auts)
+            } else {
+                throw EUICCError.es10Error(String(format: "未知 USIM AUTH 标签 0x%02X", tag))
+            }
+        }
+    }
+
     // MARK: - Session & APDU helpers
 
     private func withCardSession<T>(

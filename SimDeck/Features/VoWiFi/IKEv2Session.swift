@@ -1,0 +1,688 @@
+import Foundation
+import CryptoKit
+import Network
+import Security
+
+enum USIMAuthResult {
+    case success(res: Data, ck: Data, ik: Data)
+    case syncFailure(auts: Data)
+}
+
+enum IKEv2SessionError: LocalizedError {
+    case invalidResponse(String)
+    case notifyError(String)
+    case unsupportedEAP(String)
+    case timeout(String)
+    case missingTunnelConfig
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidResponse(let msg): return "IKEv2 响应异常：\(msg)"
+        case .notifyError(let msg): return "ePDG 拒绝：\(msg)"
+        case .unsupportedEAP(let msg): return "EAP-AKA 异常：\(msg)"
+        case .timeout(let msg): return "等待 ePDG 响应超时：\(msg)"
+        case .missingTunnelConfig: return "ePDG 未下发内网 IP 或 P-CSCF 地址"
+        }
+    }
+}
+
+final class IKEv2Session {
+    typealias LogHandler = (String) -> Void
+    typealias USIMAuthProvider = (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult
+
+    private let serverIP: String
+    private let port: UInt16
+    private let identity: USIMIdentity
+    private let log: LogHandler
+    private let usimAuth: USIMAuthProvider
+
+    private var connection: NWConnection?
+    private let queue = DispatchQueue(label: "com.example.simdeck.ikev2session")
+
+    private var spiI = Data()
+    private var spiR = Data(repeating: 0, count: 8)
+    private var nonceI = Data()
+    private var nonceR = Data()
+    private var initRequestBytes = Data()
+    private var initResponseBytes = Data()
+    private var keys: IKEv2Keys?
+    private var messageID: UInt32 = 0
+    private var initiatorESPSPI = Data()
+
+    private var lastIDiBody = Data()
+    private var lastMSK = Data()
+
+    init(
+        serverIP: String,
+        port: UInt16 = 4500,
+        identity: USIMIdentity,
+        usimAuth: @escaping USIMAuthProvider,
+        log: @escaping LogHandler
+    ) {
+        self.serverIP = serverIP
+        self.port = port
+        self.identity = identity
+        self.usimAuth = usimAuth
+        self.log = log
+    }
+
+    func establishTunnel() async throws -> UserspaceESPTunnel {
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            throw IKEv2SessionError.invalidResponse("无效端口 \(port)")
+        }
+
+        let conn = NWConnection(host: NWEndpoint.Host(serverIP), port: nwPort, using: .udp)
+        self.connection = conn
+
+        try await waitReady(conn: conn)
+
+        // 1. IKE_SA_INIT with ECP-256 (DH Group 19)
+        spiI = randomBytes(8)
+        nonceI = randomBytes(32)
+        initiatorESPSPI = randomBytes(4)
+
+        let privKey = P256.KeyAgreement.PrivateKey()
+        let pubRaw = privKey.publicKey.rawRepresentation // 64 bytes: X || Y
+
+        let saInitPacket = buildSAInitRequest(publicKeyXY: pubRaw)
+        initRequestBytes = saInitPacket
+        log("→ 发送 IKE_SA_INIT (ECP-256 / AES-256-CBC / SHA-256) 至 \(serverIP):\(port)")
+
+        let saInitResp = try await exchange(conn: conn, packet: wrapNATT(saInitPacket), label: "IKE_SA_INIT")
+        initResponseBytes = saInitResp
+
+        guard saInitResp.count >= 28 else {
+            throw IKEv2SessionError.invalidResponse("IKE_SA_INIT 长度不足 (\(saInitResp.count)B)")
+        }
+
+        spiR = saInitResp.subdata(in: 8..<16)
+        let payloads = parsePayloads(from: saInitResp)
+
+        for p in payloads where p.type == 41 {
+            if let errMsg = fatalNotifyDescription(p.body) {
+                throw IKEv2SessionError.notifyError(errMsg)
+            }
+            if let note = infoNotifyDescription(p.body) {
+                log("   Notify: \(note)")
+            }
+        }
+
+        guard let kePayload = payloads.first(where: { $0.type == 34 }), kePayload.body.count >= 4 else {
+            throw IKEv2SessionError.invalidResponse("缺少 KE 载荷")
+        }
+        let dhGroup = readUInt16(kePayload.body, at: 0)
+        let peerPubRaw = kePayload.body.subdata(in: 4..<kePayload.body.count)
+        guard dhGroup == 19, peerPubRaw.count == 64 else {
+            throw IKEv2SessionError.invalidResponse("ePDG 返回 DH Group \(dhGroup) (长度 \(peerPubRaw.count)B)，当前版本仅支持 Group 19 (ECP-256)")
+        }
+
+        guard let nrPayload = payloads.first(where: { $0.type == 40 }) else {
+            throw IKEv2SessionError.invalidResponse("缺少 Nonce(Nr) 载荷")
+        }
+        nonceR = nrPayload.body
+
+        let peerPub = try P256.KeyAgreement.PublicKey(rawRepresentation: peerPubRaw)
+        let sharedSecret = try privKey.sharedSecretFromKeyAgreement(with: peerPub)
+        let sharedBytes = sharedSecret.withUnsafeBytes { Data($0) }
+
+        let derived = IKEv2Keys.derive(
+            sharedSecret: sharedBytes,
+            nonceI: nonceI,
+            nonceR: nonceR,
+            spiI: spiI,
+            spiR: spiR
+        )
+        self.keys = derived
+        log("✅ IKE_SA_INIT 完成！SPIr=\(hex(spiR))，已完成 ECP-256 密钥派生")
+
+        // 2. IKE_AUTH #1 (IDi + IDr + CP + SAi2 + TSi + TSr)
+        let nai = identity.eapAKANAI
+        lastIDiBody = Data([0x03, 0x00, 0x00, 0x00]) + Data(nai.utf8) // ID_RFC822_ADDR
+        let idrBody = Data([0x02, 0x00, 0x00, 0x00]) + Data("ims".utf8) // ID_FQDN = "ims"
+
+        let auth1Inner: [(UInt8, Data)] = [
+            (35, lastIDiBody),              // IDi
+            (36, idrBody),                  // IDr
+            (47, buildCFGRequest()),        // CP(CFG_REQUEST)
+            (33, buildESPSAProposal()),     // SAi2
+            (44, buildAllIPv4TS()),         // TSi
+            (45, buildAllIPv4TS())          // TSr
+        ]
+        var respPayloads = try await sendEncryptedIKEAuth(conn: conn, keys: derived, inner: auth1Inner, label: "IKE_AUTH #1")
+
+        // 3. EAP-AKA challenge loop
+        var akaKeys: EAPAKACrypto?
+        var authLoop = 0
+        var gotEAPSuccess = false
+
+        while authLoop < 4 {
+            authLoop += 1
+            for p in respPayloads where p.type == 41 {
+                if let errMsg = fatalNotifyDescription(p.body) {
+                    throw IKEv2SessionError.notifyError(errMsg)
+                }
+            }
+
+            guard let eapPayload = respPayloads.first(where: { $0.type == 48 }) else {
+                throw IKEv2SessionError.invalidResponse("ePDG 未返回 EAP 载荷")
+            }
+            let eap = eapPayload.body
+            guard eap.count >= 4 else {
+                throw IKEv2SessionError.unsupportedEAP("EAP 报文过短")
+            }
+
+            let eapCode = eap[0]
+            let eapId = eap[1]
+
+            if eapCode == 3 {
+                // EAP-Success
+                log("✅ 收到 EAP-Success！")
+                gotEAPSuccess = true
+                break
+            }
+            if eapCode == 4 {
+                throw IKEv2SessionError.unsupportedEAP("ePDG 返回 EAP-Failure")
+            }
+            guard eapCode == 1, eap.count >= 8 else {
+                throw IKEv2SessionError.unsupportedEAP("未知 EAP code=\(eapCode)")
+            }
+
+            let eapType = eap[4]
+            let subtype = eap[5]
+            guard eapType == 23 else {
+                throw IKEv2SessionError.unsupportedEAP("期望 EAP-AKA (23)，实际收到 type=\(eapType)")
+            }
+
+            if subtype == 1 {
+                // AKA-Challenge
+                log("→ 收到 EAP-AKA Challenge，正在调用 USB 卡槽 USIM AUTHENTICATE…")
+                let attrs = parseEAPAttributes(from: eap.subdata(in: 8..<eap.count))
+                guard let randAttr = attrs.first(where: { $0.type == 1 }), randAttr.value.count >= 18,
+                      let autnAttr = attrs.first(where: { $0.type == 2 }), autnAttr.value.count >= 18 else {
+                    throw IKEv2SessionError.unsupportedEAP("AKA-Challenge 缺少 AT_RAND 或 AT_AUTN")
+                }
+
+                let rand = randAttr.value.subdata(in: 2..<18)
+                let autn = autnAttr.value.subdata(in: 2..<18)
+
+                let authRes = try await usimAuth(rand, autn)
+                switch authRes {
+                case .success(let res, let ck, let ik):
+                    log("✅ USIM 鉴权成功！RES=\(res.count)B CK=\(ck.count)B IK=\(ik.count)B")
+                    let derivedAKA = EAPAKACrypto.deriveKeys(identity: nai, ik: ik, ck: ck)
+                    akaKeys = derivedAKA
+                    lastMSK = derivedAKA.msk
+
+                    let eapResp = buildAKAChallengeResponse(eapId: eapId, res: res, kAut: derivedAKA.kAut)
+                    respPayloads = try await sendEncryptedIKEAuth(
+                        conn: conn,
+                        keys: derived,
+                        inner: [(48, eapResp)],
+                        label: "IKE_AUTH #\(authLoop + 1) (AKA-Challenge Resp)"
+                    )
+                case .syncFailure(let auts):
+                    log("ℹ️ USIM SQN 不同步，发送 AKA-Synchronization-Failure (AUTS)…")
+                    let syncResp = buildAKASyncFailure(eapId: eapId, auts: auts)
+                    respPayloads = try await sendEncryptedIKEAuth(
+                        conn: conn,
+                        keys: derived,
+                        inner: [(48, syncResp)],
+                        label: "IKE_AUTH #\(authLoop + 1) (AKA-SyncFail)"
+                    )
+                }
+            } else {
+                throw IKEv2SessionError.unsupportedEAP("未支持的 EAP-AKA subtype=\(subtype)")
+            }
+        }
+
+        guard gotEAPSuccess, let _ = akaKeys, lastMSK.count >= 32 else {
+            throw IKEv2SessionError.unsupportedEAP("未完成 EAP-AKA 认证")
+        }
+
+        // 4. Final IKE_AUTH with AUTH payload derived from MSK[0..<32]
+        let authPayload = computeEAPAuthPayload(msk: lastMSK, skPi: derived.skPi, idiBody: lastIDiBody)
+        let finalResp = try await sendEncryptedIKEAuth(
+            conn: conn,
+            keys: derived,
+            inner: [(39, authPayload)],
+            label: "IKE_AUTH (Final AUTH)"
+        )
+
+        for p in finalResp where p.type == 41 {
+            if let errMsg = fatalNotifyDescription(p.body) {
+                throw IKEv2SessionError.notifyError(errMsg)
+            }
+        }
+
+        // 5. Parse CFG_REPLY (inner IPv4 + DNS + P-CSCF) and SAr2 (ESP SPI)
+        var innerIPv4 = ""
+        var dns: [String] = []
+        var pcscf: [String] = []
+        var responderESPSPI = Data(repeating: 0, count: 4)
+
+        if let cp = finalResp.first(where: { $0.type == 47 }) {
+            let cfg = parseCFGReply(cp.body)
+            innerIPv4 = cfg.innerIPv4
+            dns = cfg.dns
+            pcscf = cfg.pcscf
+        }
+        if let sa2 = finalResp.first(where: { $0.type == 33 }), sa2.body.count >= 12 {
+            // First proposal SPI at offset 8..12 when spiSize == 4
+            if sa2.body[6] == 4 {
+                responderESPSPI = sa2.body.subdata(in: 8..<12)
+            }
+        }
+
+        let childKeys = derived.deriveChildSAKeys(nonceI: nonceI, nonceR: nonceR)
+        log("✅ ESP 隧道建立成功！内网 IP=\(innerIPv4.isEmpty ? "—" : innerIPv4)  P-CSCF=\(pcscf.joined(separator: ", "))")
+
+        return UserspaceESPTunnel(
+            initiatorSPI: initiatorESPSPI,
+            responderSPI: responderESPSPI,
+            encKeyOut: childKeys.encI,
+            intKeyOut: childKeys.intI,
+            encKeyIn: childKeys.encR,
+            intKeyIn: childKeys.intR,
+            innerIPv4: innerIPv4,
+            pcscfAddresses: pcscf,
+            dnsAddresses: dns
+        )
+    }
+
+    func close() {
+        connection?.cancel()
+        connection = nil
+    }
+
+    // MARK: - Encrypted IKE_AUTH helper
+
+    private func sendEncryptedIKEAuth(
+        conn: NWConnection,
+        keys: IKEv2Keys,
+        inner: [(UInt8, Data)],
+        label: String
+    ) async throws -> [(type: UInt8, body: Data)] {
+        messageID &+= 1
+        let firstType = inner.first?.0 ?? 0
+
+        var plaintext = Data()
+        for i in 0..<inner.count {
+            let nextType: UInt8 = (i + 1 < inner.count) ? inner[i + 1].0 : 0
+            let body = inner[i].1
+            let len = 4 + body.count
+            plaintext.append(contentsOf: [nextType, 0x00, UInt8((len >> 8) & 0xFF), UInt8(len & 0xFF)])
+            plaintext.append(body)
+        }
+
+        // RFC 7296 padding
+        let padLen = (16 - ((plaintext.count + 1) % 16)) % 16
+        if padLen > 0 { plaintext.append(Data(repeating: 0, count: padLen)) }
+        plaintext.append(UInt8(padLen))
+
+        let iv = randomBytes(16)
+        let cipher = try AESCBCHelper.encrypt(data: plaintext, key: keys.skEi, iv: iv)
+
+        let skPayloadLen = 4 + iv.count + cipher.count + 16
+        let totalLen = 28 + skPayloadLen
+
+        var msg = Data()
+        msg.append(spiI)
+        msg.append(spiR)
+        msg.append(contentsOf: [
+            46,   // SK
+            0x20, // v2.0
+            35,   // IKE_AUTH
+            0x08, // Initiator
+            UInt8((messageID >> 24) & 0xFF),
+            UInt8((messageID >> 16) & 0xFF),
+            UInt8((messageID >> 8) & 0xFF),
+            UInt8(messageID & 0xFF),
+            UInt8((totalLen >> 24) & 0xFF),
+            UInt8((totalLen >> 16) & 0xFF),
+            UInt8((totalLen >> 8) & 0xFF),
+            UInt8(totalLen & 0xFF),
+            firstType, 0x00,
+            UInt8((skPayloadLen >> 8) & 0xFF),
+            UInt8(skPayloadLen & 0xFF)
+        ])
+        msg.append(iv)
+        msg.append(cipher)
+        let icv = IKEv2Keys.hmacSHA256_128(key: keys.skAi, data: msg)
+        msg.append(icv)
+
+        log("→ 发送 \(label) (mid=\(messageID), \(msg.count)B)")
+        let resp = try await exchange(conn: conn, packet: wrapNATT(msg), label: label)
+        return try decryptSKResponse(resp, keys: keys)
+    }
+
+    private func decryptSKResponse(_ packet: Data, keys: IKEv2Keys) throws -> [(type: UInt8, body: Data)] {
+        guard packet.count >= 28 + 4 + 16 + 16 + 16 else {
+            throw IKEv2SessionError.invalidResponse("SK 响应过短 (\(packet.count)B)")
+        }
+        guard packet[16] == 46 else {
+            // Unencrypted error notify
+            let plain = parsePayloads(from: packet)
+            if let n = plain.first(where: { $0.type == 41 }), let err = fatalNotifyDescription(n.body) {
+                throw IKEv2SessionError.notifyError(err)
+            }
+            throw IKEv2SessionError.invalidResponse("收到非加密载荷 next=\(packet[16])")
+        }
+
+        let authPart = packet.prefix(packet.count - 16)
+        let icv = packet.suffix(16)
+        let expected = IKEv2Keys.hmacSHA256_128(key: keys.skAr, data: authPart)
+        guard icv == expected else {
+            throw IKEv2CryptoError.icvMismatch
+        }
+
+        let firstInnerType = packet[28]
+        let iv = authPart.subdata(in: 32..<48)
+        let ciphertext = authPart.subdata(in: 48..<authPart.count)
+        let plaintext = try AESCBCHelper.decrypt(data: ciphertext, key: keys.skEr, iv: iv)
+        guard let padLen = plaintext.last else {
+            throw IKEv2CryptoError.invalidPadding
+        }
+        let innerLen = plaintext.count - 1 - Int(padLen)
+        guard innerLen >= 0 else {
+            throw IKEv2CryptoError.invalidPadding
+        }
+        let innerBytes = plaintext.prefix(innerLen)
+        return parsePayloadChain(firstType: firstInnerType, data: Data(innerBytes), startOffset: 0)
+    }
+
+    // MARK: - Packet builders
+
+    private func buildSAInitRequest(publicKeyXY: Data) -> Data {
+        let transforms: [[UInt8]] = [
+            // ENCR AES-CBC-256
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00],
+            // PRF HMAC-SHA256
+            [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x05],
+            // INTEG HMAC-SHA256-128
+            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0C],
+            // DH Group 19 (ECP-256)
+            [0x00, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x13]
+        ]
+        var prop = Data()
+        let propLen = 8 + transforms.reduce(0) { $0 + $1.count }
+        prop.append(contentsOf: [0x00, 0x00, UInt8((propLen >> 8) & 0xFF), UInt8(propLen & 0xFF)])
+        prop.append(contentsOf: [0x01, 0x01, 0x00, UInt8(transforms.count)])
+        for t in transforms { prop.append(contentsOf: t) }
+
+        var sa = Data()
+        let saLen = 4 + prop.count
+        sa.append(contentsOf: [34, 0x00, UInt8((saLen >> 8) & 0xFF), UInt8(saLen & 0xFF)])
+        sa.append(prop)
+
+        var ke = Data()
+        let keLen = 8 + publicKeyXY.count
+        ke.append(contentsOf: [40, 0x00, UInt8((keLen >> 8) & 0xFF), UInt8(keLen & 0xFF)])
+        ke.append(contentsOf: [0x00, 0x13, 0x00, 0x00]) // Group 19
+        ke.append(publicKeyXY)
+
+        var ni = Data()
+        let niLen = 4 + nonceI.count
+        ni.append(contentsOf: [0x00, 0x00, UInt8((niLen >> 8) & 0xFF), UInt8(niLen & 0xFF)])
+        ni.append(nonceI)
+
+        let body = sa + ke + ni
+        let total = 28 + body.count
+        var hdr = Data()
+        hdr.append(spiI)
+        hdr.append(Data(repeating: 0, count: 8))
+        hdr.append(contentsOf: [
+            33, 0x20, 34, 0x08,
+            0x00, 0x00, 0x00, 0x00,
+            UInt8((total >> 24) & 0xFF),
+            UInt8((total >> 16) & 0xFF),
+            UInt8((total >> 8) & 0xFF),
+            UInt8(total & 0xFF)
+        ])
+        return hdr + body
+    }
+
+    private func buildCFGRequest() -> Data {
+        var data = Data([0x01, 0x00, 0x00, 0x00]) // CFG_REQUEST
+        data.append(contentsOf: [0x00, 0x01, 0x00, 0x00]) // INTERNAL_IP4_ADDRESS
+        data.append(contentsOf: [0x00, 0x03, 0x00, 0x00]) // INTERNAL_IP4_DNS
+        data.append(contentsOf: [0x40, 0x00, 0x00, 0x00]) // P_CSCF_IP4_ADDRESS (16384)
+        return data
+    }
+
+    private func buildESPSAProposal() -> Data {
+        let transforms: [[UInt8]] = [
+            // ENCR AES-CBC-256
+            [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00],
+            // INTEG HMAC-SHA256-128
+            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0C],
+            // ESN = No ESN (last)
+            [0x00, 0x00, 0x00, 0x08, 0x05, 0x00, 0x00, 0x00]
+        ]
+        var prop = Data()
+        let propLen = 8 + 4 + transforms.reduce(0) { $0 + $1.count }
+        prop.append(contentsOf: [0x00, 0x00, UInt8((propLen >> 8) & 0xFF), UInt8(propLen & 0xFF)])
+        prop.append(contentsOf: [0x01, 0x03, 0x04, UInt8(transforms.count)]) // ESP, spiSize=4
+        prop.append(initiatorESPSPI)
+        for t in transforms { prop.append(contentsOf: t) }
+        return prop
+    }
+
+    private func buildAllIPv4TS() -> Data {
+        // 1 selector, TS_IPV4_ADDR_RANGE (7), proto=0, len=16, ports 0..65535, 0.0.0.0..255.255.255.255
+        return Data([
+            0x01, 0x00, 0x00, 0x00,
+            0x07, 0x00, 0x00, 0x10,
+            0x00, 0x00, 0xFF, 0xFF,
+            0x00, 0x00, 0x00, 0x00,
+            0xFF, 0xFF, 0xFF, 0xFF
+        ])
+    }
+
+    private func buildAKAChallengeResponse(eapId: UInt8, res: Data, kAut: Data) -> Data {
+        // AT_RES (type=3): len in 4B words, 2B bitLen, res bytes, zero pad
+        let resPaddedLen = ((2 + res.count + 3) / 4) * 4
+        let atResWords = UInt8((2 + resPaddedLen) / 4)
+        var atRes = Data([3, atResWords])
+        let bitLen = UInt16(res.count * 8)
+        atRes.append(contentsOf: [UInt8((bitLen >> 8) & 0xFF), UInt8(bitLen & 0xFF)])
+        atRes.append(res)
+        let padCount = resPaddedLen - (2 + res.count)
+        if padCount > 0 { atRes.append(Data(repeating: 0, count: padCount)) }
+
+        // AT_MAC (type=11): 5 words = 20 bytes (type(1), len(1), reserved(2), mac(16))
+        let atMacZero = Data([11, 5, 0, 0]) + Data(repeating: 0, count: 16)
+
+        let totalLen = 8 + atRes.count + atMacZero.count
+        var eap = Data([
+            2, eapId, // EAP-Response
+            UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF),
+            23, 1, 0, 0 // EAP-AKA, AKA-Challenge
+        ])
+        eap.append(atRes)
+        let macOffset = eap.count + 4
+        eap.append(atMacZero)
+
+        let mac = EAPAKACrypto.hmacSHA1_128(kAut: kAut, data: eap)
+        eap.replaceSubrange(macOffset..<(macOffset + 16), with: mac)
+        return eap
+    }
+
+    private func buildAKASyncFailure(eapId: UInt8, auts: Data) -> Data {
+        // AT_AUTS (type=4): 4 words = 16 bytes (type, len=4, 14-byte AUTS)
+        var autsAttr = Data([4, 4])
+        autsAttr.append(auts.prefix(14))
+        if autsAttr.count < 16 { autsAttr.append(Data(repeating: 0, count: 16 - autsAttr.count)) }
+        let totalLen = 8 + autsAttr.count
+        var eap = Data([2, eapId, UInt8((totalLen >> 8) & 0xFF), UInt8(totalLen & 0xFF), 23, 4, 0, 0])
+        eap.append(autsAttr)
+        return eap
+    }
+
+    private func computeEAPAuthPayload(msk: Data, skPi: Data, idiBody: Data) -> Data {
+        var signedOctets = initRequestBytes
+        signedOctets.append(nonceR)
+        signedOctets.append(IKEv2Keys.prfSHA256(key: skPi, data: idiBody))
+
+        let keyPad = Data("Key Pad for IKEv2".utf8)
+        let authKey = IKEv2Keys.prfSHA256(key: msk.prefix(32), data: keyPad)
+        let mac = IKEv2Keys.prfSHA256(key: authKey, data: signedOctets)
+        return Data([0x02, 0x00, 0x00, 0x00]) + mac // AUTH_METHOD = 2 (Shared Key MIC)
+    }
+
+    // MARK: - Transport & parsing
+
+    private func wrapNATT(_ ike: Data) -> Data {
+        port == 4500 ? (Data([0, 0, 0, 0]) + ike) : ike
+    }
+
+    private func waitReady(conn: NWConnection) async throws {
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
+            var done = false
+            func finish(_ res: Result<Void, Error>) {
+                lock.lock(); defer { lock.unlock() }
+                guard !done else { return }
+                done = true
+                cont.resume(with: res)
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(.success(()))
+                case .failed(let e): finish(.failure(e))
+                default: break
+                }
+            }
+            conn.start(queue: queue)
+        }
+    }
+
+    private func exchange(conn: NWConnection, packet: Data, label: String, timeout: Double = 6.0) async throws -> Data {
+        try await withCheckedThrowingContinuation { cont in
+            let lock = NSLock()
+            var done = false
+            func finish(_ res: Result<Data, Error>) {
+                lock.lock(); defer { lock.unlock() }
+                guard !done else { return }
+                done = true
+                cont.resume(with: res)
+            }
+            queue.asyncAfter(deadline: .now() + timeout) {
+                finish(.failure(IKEv2SessionError.timeout(label)))
+            }
+            conn.send(content: packet, completion: .contentProcessed { sendErr in
+                if let sendErr { finish(.failure(sendErr)); return }
+                conn.receiveMessage { data, _, _, recvErr in
+                    if let recvErr { finish(.failure(recvErr)); return }
+                    guard let data else {
+                        finish(.failure(IKEv2SessionError.invalidResponse("收到空响应")))
+                        return
+                    }
+                    if self.port == 4500 && data.count >= 4 && data.prefix(4) == Data([0, 0, 0, 0]) {
+                        finish(.success(data.subdata(in: 4..<data.count)))
+                    } else {
+                        finish(.success(data))
+                    }
+                }
+            })
+        }
+    }
+
+    private func parsePayloads(from ike: Data) -> [(type: UInt8, body: Data)] {
+        guard ike.count >= 28 else { return [] }
+        return parsePayloadChain(firstType: ike[16], data: ike, startOffset: 28)
+    }
+
+    private func parsePayloadChain(firstType: UInt8, data: Data, startOffset: Int) -> [(type: UInt8, body: Data)] {
+        var result: [(type: UInt8, body: Data)] = []
+        var nextType = firstType
+        var offset = startOffset
+        var guardCount = 0
+        while nextType != 0 && offset + 4 <= data.count && guardCount < 32 {
+            guardCount += 1
+            let following = data[offset]
+            let len = Int(readUInt16(data, at: offset + 2))
+            guard len >= 4, offset + len <= data.count else { break }
+            let body = data.subdata(in: (offset + 4)..<(offset + len))
+            result.append((nextType, body))
+            nextType = following
+            offset += len
+        }
+        return result
+    }
+
+    private func parseEAPAttributes(from data: Data) -> [(type: UInt8, value: Data)] {
+        var out: [(UInt8, Data)] = []
+        var offset = 0
+        while offset + 2 <= data.count {
+            let type = data[offset]
+            let len = Int(data[offset + 1]) * 4
+            guard len >= 4, offset + len <= data.count else { break }
+            out.append((type, data.subdata(in: (offset + 2)..<(offset + len))))
+            offset += len
+        }
+        return out
+    }
+
+    private func parseCFGReply(_ data: Data) -> (innerIPv4: String, dns: [String], pcscf: [String]) {
+        var inner = ""
+        var dns: [String] = []
+        var pcscf: [String] = []
+        var offset = 4 // skip CFG_REPLY header
+        while offset + 4 <= data.count {
+            let type = readUInt16(data, at: offset)
+            let len = Int(readUInt16(data, at: offset + 2))
+            offset += 4
+            guard offset + len <= data.count else { break }
+            let val = data.subdata(in: offset..<(offset + len))
+            offset += len
+            if len == 4 {
+                let ip = val.map { String($0) }.joined(separator: ".")
+                if type == 1 { inner = ip }
+                else if type == 3 { dns.append(ip) }
+                else if type == 16384 || type == 20 { pcscf.append(ip) }
+            }
+        }
+        return (inner, dns, pcscf)
+    }
+
+    private func fatalNotifyDescription(_ body: Data) -> String? {
+        guard body.count >= 4 else { return nil }
+        let code = readUInt16(body, at: 2)
+        switch code {
+        case 7: return "INVALID_SYNTAX (7)"
+        case 14: return "NO_PROPOSAL_CHOSEN (14) — ePDG 不接受当前加密套件"
+        case 17:
+            let dh = body.count >= 6 ? readUInt16(body, at: 4) : 0
+            return "INVALID_KE_PAYLOAD (17) — ePDG 要求 DH Group \(dh)"
+        case 24: return "AUTHENTICATION_FAILED (24)"
+        case 35: return "NO_ADDITIONAL_SAS (35)"
+        case 43: return "TEMPORARY_FAILURE (43)"
+        case 9000..<9100: return "3GPP 错误 Notify(\(code))"
+        default:
+            return code < 16384 ? "Notify Error(\(code))" : nil
+        }
+    }
+
+    private func infoNotifyDescription(_ body: Data) -> String? {
+        guard body.count >= 4 else { return nil }
+        let code = readUInt16(body, at: 2)
+        if code >= 16384 {
+            return "Notify(\(code))"
+        }
+        return nil
+    }
+
+    private func readUInt16(_ data: Data, at idx: Int) -> UInt16 {
+        (UInt16(data[idx]) << 8) | UInt16(data[idx + 1])
+    }
+
+    private func randomBytes(_ count: Int) -> Data {
+        var bytes = [UInt8](repeating: 0, count: count)
+        _ = SecRandomCopyBytes(kSecRandomDefault, count, &bytes)
+        return Data(bytes)
+    }
+
+    private func hex(_ data: Data) -> String {
+        data.map { String(format: "%02X", $0) }.joined()
+    }
+}

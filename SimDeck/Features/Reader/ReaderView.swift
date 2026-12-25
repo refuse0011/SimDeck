@@ -277,7 +277,14 @@ struct ReaderView: View {
                     get: { voWiFiManager.isEnabled },
                     set: { newVal in
                         if newVal {
-                            Task { await voWiFiManager.startHandshake(identity: usbReader.usimIdentity) }
+                            Task {
+                                await voWiFiManager.startHandshake(
+                                    identity: usbReader.usimIdentity,
+                                    usimAuth: { rand, autn in
+                                        try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
+                                    }
+                                )
+                            }
                         } else {
                             voWiFiManager.stop()
                         }
