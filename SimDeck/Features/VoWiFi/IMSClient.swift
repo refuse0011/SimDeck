@@ -774,7 +774,7 @@ final class IMSClient: @unchecked Sendable {
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
         let viaPort = activeGm != nil ? clientPortS : localPort
         let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
-        let prefURI = preferredIdentityURI()
+        let prefURI = preferredSMSIdentityURI()
         let reqURI = smsc.isEmpty ? "sip:\(activeHomeDomain)" : "sip:\(smsc)@\(activeHomeDomain);user=phone"
 
         var headerLines = [
@@ -806,6 +806,23 @@ final class IMSClient: @unchecked Sendable {
 
         log("→ 发送 SMS over IP 至 \(cleanDest) (\(text.count) 字, SMSC=\(smsc.isEmpty ? "默认" : smsc) [\(smscSource)], RP-DATA \(rpData.count)B)")
         try await sendSIPDatagram(packet, label: "SIP MESSAGE (SMS)")
+    }
+
+    /// For MO SMS over IP (3GPP TS 24.341), prefer the `tel:` URI from P-Associated-URI
+    /// (proven required on Lebara UK & VOXI; falling back to `sip:+...` then `activeIMPU`).
+    private func preferredSMSIdentityURI() -> String {
+        if let assoc = activeAssociatedURI {
+            for part in assoc.split(separator: ",") {
+                let s = part.trimmingCharacters(in: .whitespaces)
+                if let l = s.firstIndex(of: "<"), let r = s.firstIndex(of: ">"), l < r {
+                    let candidate = String(s[s.index(after: l)..<r])
+                    if candidate.lowercased().hasPrefix("tel:") {
+                        return candidate
+                    }
+                }
+            }
+        }
+        return preferredIdentityURI()
     }
 
     private func preferredIdentityURI() -> String {
