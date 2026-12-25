@@ -59,6 +59,29 @@ final class IKEv2Session {
     private var espPumpStarted = false
     private var espBuffer: [Data] = []
     private var espWaiter: ((Data) -> Void)?
+    private var incomingESPHandler: (@Sendable (Data) -> Void)?
+
+    func setIncomingESPHandler(_ handler: (@Sendable (Data) -> Void)?) {
+        espLock.lock()
+        incomingESPHandler = handler
+        let pending = espBuffer
+        if handler != nil {
+            espBuffer.removeAll()
+        }
+        espLock.unlock()
+        if let handler, !pending.isEmpty {
+            for pkt in pending { handler(pkt) }
+        }
+        if let conn = self.connection, handler != nil {
+            ensureESPPump(conn: conn)
+        }
+    }
+
+    /// Sends an RFC 3948 NAT-T keepalive packet (single byte 0xFF) over UDP/4500.
+    func sendNATKeepalive() {
+        guard port == 4500, let conn = self.connection else { return }
+        conn.send(content: Data([0xFF]), completion: .contentProcessed { _ in })
+    }
 
     init(
         serverIP: String,
@@ -507,6 +530,9 @@ final class IKEv2Session {
                     self.espWaiter = nil
                     self.espLock.unlock()
                     waiter(data)
+                } else if let handler = self.incomingESPHandler {
+                    self.espLock.unlock()
+                    handler(data)
                 } else {
                     self.espBuffer.append(data)
                     self.espLock.unlock()

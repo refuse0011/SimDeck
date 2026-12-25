@@ -1,0 +1,205 @@
+import SwiftUI
+
+struct MessagesView: View {
+    @ObservedObject var voWiFiManager: VoWiFiManager
+    @ObservedObject var smsStore: SMSStore
+
+    @State private var showingCompose = false
+    @State private var recipient = ""
+    @State private var draftText = ""
+
+    private var isVoWiFiReady: Bool {
+        voWiFiManager.imsRegistration != nil
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    HStack(spacing: 10) {
+                        Circle()
+                            .fill(isVoWiFiReady ? Color.green : Color.secondary.opacity(0.4))
+                            .frame(width: 9, height: 9)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(isVoWiFiReady ? "VoWiFi 已就绪 · 可收发短信" : "VoWiFi 未连接")
+                                .font(.subheadline.weight(.medium))
+                            Text(isVoWiFiReady
+                                 ? "已开启 \(max(10, voWiFiManager.keepaliveSeconds))s NAT-T 保活与 SMS over IP 监听"
+                                 : "请先在「读卡器」页开启 Wi-Fi 通话开关")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                Section {
+                    if smsStore.conversations.isEmpty {
+                        ContentUnavailableView(
+                            "暂无短信",
+                            systemImage: "message",
+                            description: Text("开启 Wi-Fi 通话后，收到的 SMS over IP 短信会自动显示在这里；点击右上角可发送新短信。")
+                        )
+                        .listRowBackground(Color.clear)
+                    } else {
+                        ForEach(smsStore.conversations) { conv in
+                            NavigationLink {
+                                SMSThreadView(peer: conv.peer, voWiFiManager: voWiFiManager, smsStore: smsStore)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(conv.peer)
+                                            .font(.headline)
+                                        Spacer()
+                                        Text(conv.latest.timestamp, style: .time)
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Text(conv.latest.body)
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(2)
+                                }
+                                .padding(.vertical, 2)
+                            }
+                            .swipeActions {
+                                Button(role: .destructive) {
+                                    smsStore.deleteConversation(peer: conv.peer)
+                                } label: {
+                                    Label("删除", systemImage: "trash")
+                                }
+                            }
+                        }
+                    }
+                } header: {
+                    Text("会话 (\(smsStore.conversations.count))")
+                }
+            }
+            .navigationTitle("信息")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    if !smsStore.messages.isEmpty {
+                        Button("清空", role: .destructive) {
+                            smsStore.clear()
+                        }
+                    }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        recipient = ""
+                        draftText = ""
+                        showingCompose = true
+                    } label: {
+                        Image(systemName: "square.and.pencil")
+                    }
+                }
+            }
+            .sheet(isPresented: $showingCompose) {
+                NavigationStack {
+                    Form {
+                        Section("收件人") {
+                            TextField("例如 +447xxxxxxxxx 或 +86138xxxxxxxx", text: $recipient)
+                                .keyboardType(.phonePad)
+                        }
+                        Section("内容") {
+                            TextEditor(text: $draftText)
+                                .frame(minHeight: 120)
+                            Text("纯英文使用 GSM-7（最多 160 字符）；含中文自动使用 UCS-2（最多 70 字）。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .navigationTitle("新短信")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") { showingCompose = false }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("发送") {
+                                let to = recipient
+                                let text = draftText
+                                showingCompose = false
+                                Task {
+                                    await voWiFiManager.sendSMS(to: to, text: text)
+                                }
+                            }
+                            .disabled(recipient.trimmingCharacters(in: .whitespaces).isEmpty || draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isVoWiFiReady)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private struct SMSThreadView: View {
+    let peer: String
+    @ObservedObject var voWiFiManager: VoWiFiManager
+    @ObservedObject var smsStore: SMSStore
+    @State private var replyText = ""
+
+    private var threadMessages: [SMSMessage] {
+        smsStore.messages
+            .filter { $0.peer == peer }
+            .sorted { $0.timestamp < $1.timestamp }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 10) {
+                        ForEach(threadMessages) { msg in
+                            HStack {
+                                if msg.direction == .outgoing { Spacer(minLength: 48) }
+                                VStack(alignment: msg.direction == .outgoing ? .trailing : .leading, spacing: 3) {
+                                    Text(msg.body)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 8)
+                                        .background(msg.direction == .outgoing ? Color.accentColor : Color(.secondarySystemBackground))
+                                        .foregroundStyle(msg.direction == .outgoing ? .white : .primary)
+                                        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                        .textSelection(.enabled)
+                                    Text("\(msg.timestamp.formatted(date: .omitted, time: .shortened)) · \(msg.status)")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                if msg.direction == .incoming { Spacer(minLength: 48) }
+                            }
+                            .id(msg.id)
+                        }
+                    }
+                    .padding()
+                }
+                .onChange(of: threadMessages.count) { _, _ in
+                    if let last = threadMessages.last {
+                        withAnimation { proxy.scrollTo(last.id, anchor: .bottom) }
+                    }
+                }
+            }
+
+            Divider()
+            HStack(spacing: 8) {
+                TextField("输入短信内容…", text: $replyText, axis: .vertical)
+                    .textFieldStyle(.roundedBorder)
+                    .lineLimit(1...4)
+                Button {
+                    let text = replyText
+                    replyText = ""
+                    Task {
+                        await voWiFiManager.sendSMS(to: peer, text: text)
+                    }
+                } label: {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.title2)
+                }
+                .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || voWiFiManager.imsRegistration == nil)
+            }
+            .padding(.horizontal)
+            .padding(.vertical, 8)
+        }
+        .navigationTitle(peer)
+        .navigationBarTitleDisplayMode(.inline)
+    }
+}

@@ -24,8 +24,12 @@ final class VoWiFiManager: ObservableObject {
     @Published private(set) var statusSummary: String = "未启动"
     @Published private(set) var logs: [String] = []
 
+    let smsStore = SMSStore()
     private var activeSession: IKEv2Session?
+    private var activeIMSClient: IMSClient?
+    private var keepaliveTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
+    private var currentPLMN: String = ""
 
     func toggle(
         enabled: Bool,
@@ -229,11 +233,44 @@ final class VoWiFiManager: ObservableObject {
                 do {
                     let reg = try await ims.register()
                     self.imsRegistration = reg
+                    self.activeIMSClient = ims
+                    self.currentPLMN = identity.plmn
                     self.completedStageIndex = VoWiFiStage.ready.rawValue
                     self.activeStage = nil
                     let uriPart = reg.associatedURI.map { " · \($0)" } ?? ""
                     self.statusSummary = "✅ IMS 已注册就绪！\(innerDisplay)\(uriPart)"
                     log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
+
+                    // Start SMS over IP listener & best-effort SUBSCRIBE reg
+                    ims.startIncomingListener { [weak self] sender, text in
+                        Task { @MainActor [weak self] in
+                            guard let self else { return }
+                            self.smsStore.append(SMSMessage(
+                                peer: sender,
+                                body: text,
+                                direction: .incoming,
+                                status: "已收到",
+                                plmn: self.currentPLMN
+                            ))
+                        }
+                    }
+                    Task {
+                        await ims.sendSubscribeReg()
+                    }
+
+                    // Start RFC 3948 NAT-T keepalive loop (default 20s)
+                    self.keepaliveTask?.cancel()
+                    let interval = max(10, self.keepaliveSeconds)
+                    log("   已启动 \(interval)s NAT-T 保活与短信监听")
+                    self.keepaliveTask = Task { [weak self] in
+                        while !Task.isCancelled {
+                            try? await Task.sleep(nanoseconds: UInt64(interval) * 1_000_000_000)
+                            guard !Task.isCancelled else { break }
+                            await MainActor.run {
+                                self?.activeSession?.sendNATKeepalive()
+                            }
+                        }
+                    }
                 } catch {
                     self.failedStage = .ims
                     self.activeStage = nil
@@ -266,7 +303,37 @@ final class VoWiFiManager: ObservableObject {
         log("❌ 最终失败：\(finalMsg)")
     }
 
+    func sendSMS(to recipient: String, text: String) async {
+        let cleanPeer = recipient.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanPeer.isEmpty, !cleanText.isEmpty else { return }
+
+        let msg = SMSMessage(
+            peer: cleanPeer,
+            body: cleanText,
+            direction: .outgoing,
+            status: "发送中…",
+            plmn: currentPLMN
+        )
+        smsStore.append(msg)
+
+        guard let ims = activeIMSClient else {
+            smsStore.updateStatus(id: msg.id, status: "失败：VoWiFi 未连接")
+            return
+        }
+        do {
+            try await ims.sendSMS(to: cleanPeer, text: cleanText)
+            smsStore.updateStatus(id: msg.id, status: "已提交")
+        } catch {
+            smsStore.updateStatus(id: msg.id, status: "失败：\(error.localizedDescription)")
+        }
+    }
+
     func stop() {
+        keepaliveTask?.cancel()
+        keepaliveTask = nil
+        activeIMSClient?.stopIncomingListener()
+        activeIMSClient = nil
         handshakeTask?.cancel()
         handshakeTask = nil
         activeSession?.close()

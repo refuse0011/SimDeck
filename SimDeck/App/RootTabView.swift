@@ -15,6 +15,11 @@ struct RootTabView: View {
                     Label("读卡器", systemImage: "wave.3.right")
                 }
 
+            MessagesView(voWiFiManager: container.voWiFiManager, smsStore: container.voWiFiManager.smsStore)
+                .tabItem {
+                    Label("信息", systemImage: "message")
+                }
+
             GatewayView(bonjourBrowser: container.bonjourBrowser)
                 .tabItem {
                     Label("网关", systemImage: "network")

@@ -105,7 +105,7 @@ private struct GmIPsecParams {
     }
 }
 
-final class IMSClient {
+final class IMSClient: @unchecked Sendable {
     typealias LogHandler = (String) -> Void
     typealias USIMAuthProvider = (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult
 
@@ -131,6 +131,17 @@ final class IMSClient {
     private var callID = UUID().uuidString.lowercased()
     private var fromTag = String(UUID().uuidString.prefix(8)).lowercased()
     private var cseq = 1
+
+    // Saved registered session state for SMS over IP / SUBSCRIBE / keepalive
+    private var activeGm: GmIPsecParams?
+    private var activeLocalIP: String = ""
+    private var activePCSCFIP: String = ""
+    private var activeUseIPv6: Bool = false
+    private var activeHomeDomain: String = ""
+    private var activeIMPU: String = ""
+    private var activeAssociatedURI: String?
+    private var rpMsgRef: UInt8 = 0
+    private var onIncomingSMS: (@Sendable (String, String) -> Void)?
 
     init(
         session: IKEv2Session,
@@ -349,10 +360,12 @@ final class IMSClient {
                 let parsed2 = parseSIPResponse(resp2)
                 log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
                 if parsed2.statusCode == 200 {
+                    let assoc = parsed2.headers["p-associated-uri"]
+                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, gm: gm)
                     return IMSRegistrationResult(
                         statusCode: 200,
                         reason: parsed2.reason,
-                        associatedURI: parsed2.headers["p-associated-uri"],
+                        associatedURI: assoc,
                         pcscfIP: pcscfIP
                     )
                 }
@@ -376,10 +389,12 @@ final class IMSClient {
                 let parsed2 = parseSIPResponse(resp2)
                 log("← SIP 响应 #2: \(parsed2.statusCode) \(parsed2.reason)")
                 if parsed2.statusCode == 200 {
+                    let assoc = parsed2.headers["p-associated-uri"]
+                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, gm: nil)
                     return IMSRegistrationResult(
                         statusCode: 200,
                         reason: parsed2.reason,
-                        associatedURI: parsed2.headers["p-associated-uri"],
+                        associatedURI: assoc,
                         pcscfIP: pcscfIP
                     )
                 }
@@ -641,6 +656,302 @@ final class IMSClient {
             result[key] = val
         }
         return result
+    }
+
+    private func saveActiveContext(
+        localIP: String,
+        pcscfIP: String,
+        useIPv6: Bool,
+        homeDomain: String,
+        impu: String,
+        associatedURI: String?,
+        gm: GmIPsecParams?
+    ) {
+        activeLocalIP = localIP
+        activePCSCFIP = pcscfIP
+        activeUseIPv6 = useIPv6
+        activeHomeDomain = homeDomain
+        activeIMPU = impu
+        activeAssociatedURI = associatedURI
+        activeGm = gm
+    }
+
+    /// Best-effort SIP SUBSCRIBE (Event: reg) after REGISTER 200 OK so P-CSCF keeps the registration & pushes SMS/NOTIFY.
+    func sendSubscribeReg() async {
+        guard !activePCSCFIP.isEmpty else { return }
+        let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
+        let viaPort = activeGm != nil ? clientPortS : localPort
+        let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
+        let prefURI = preferredIdentityURI()
+        let lines = [
+            "SUBSCRIBE \(prefURI) SIP/2.0",
+            "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
+            "Max-Forwards: 70",
+            "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
+            "To: <\(prefURI)>",
+            "Call-ID: \(UUID().uuidString.lowercased())",
+            "CSeq: 1 SUBSCRIBE",
+            "Event: reg",
+            "Expires: 3600",
+            "Contact: <sip:\(identity.imsi)@\(hostToken):\(viaPort)>",
+            "Accept: application/reginfo+xml",
+            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
+            "Content-Length: 0",
+            "",
+            ""
+        ]
+        let sipData = Data(lines.joined(separator: "\r\n").utf8)
+        do {
+            try await sendSIPDatagram(sipData, label: "SIP SUBSCRIBE reg")
+            log("→ 已发送 SIP SUBSCRIBE reg")
+        } catch {
+            log("⚠️ SUBSCRIBE reg 发送失败（忽略）：\(error.localizedDescription)")
+        }
+    }
+
+    /// Starts listening for unsolicited inbound SIP MESSAGE (SMS) and NOTIFY packets over the ESP tunnel.
+    func startIncomingListener(onIncomingSMS: @escaping @Sendable (String, String) -> Void) {
+        self.onIncomingSMS = onIncomingSMS
+        session.setIncomingESPHandler { [weak self] espIn in
+            guard let self else { return }
+            self.handleInboundESPPacket(espIn)
+        }
+    }
+
+    func stopIncomingListener() {
+        self.onIncomingSMS = nil
+        session.setIncomingESPHandler(nil)
+    }
+
+    /// Sends an SMS over IP (3GPP TS 24.011 RP-DATA wrapping TS 23.040 SMS-SUBMIT).
+    func sendSMS(to destination: String, text: String) async throws {
+        guard !activePCSCFIP.isEmpty else {
+            throw IMSClientError.missingConfig("IMS 尚未注册就绪")
+        }
+        let cleanDest = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanDest.isEmpty, !text.isEmpty else {
+            throw IMSClientError.missingConfig("收件人或短信内容为空")
+        }
+
+        rpMsgRef &+= 1
+        let tpdu = SMSPDU.encodeSubmit(destination: cleanDest, text: text, msgRef: rpMsgRef)
+        let rpData = SMSPDU.buildRPDataMS2Net(msgRef: rpMsgRef, tpdu: tpdu)
+
+        let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
+        let viaPort = activeGm != nil ? clientPortS : localPort
+        let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
+        let prefURI = preferredIdentityURI()
+        let reqURI = "sip:\(activeHomeDomain)"
+
+        let headerLines = [
+            "MESSAGE \(reqURI) SIP/2.0",
+            "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
+            "Max-Forwards: 70",
+            "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
+            "To: <\(reqURI)>",
+            "Call-ID: \(UUID().uuidString.lowercased())",
+            "CSeq: 1 MESSAGE",
+            "P-Preferred-Identity: <\(prefURI)>",
+            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
+            "Request-Disposition: no-fork",
+            "Content-Type: application/vnd.3gpp.sms",
+            "Content-Length: \(rpData.count)",
+            "",
+            ""
+        ]
+        var packet = Data(headerLines.joined(separator: "\r\n").utf8)
+        packet.append(rpData)
+
+        log("→ 发送 SMS over IP 至 \(cleanDest) (\(text.count) 字, RP-DATA \(rpData.count)B)")
+        try await sendSIPDatagram(packet, label: "SIP MESSAGE (SMS)")
+    }
+
+    private func preferredIdentityURI() -> String {
+        if let assoc = activeAssociatedURI {
+            let parts = assoc.split(separator: ",")
+            for part in parts {
+                let s = part.trimmingCharacters(in: .whitespaces)
+                if let l = s.firstIndex(of: "<"), let r = s.firstIndex(of: ">"), l < r {
+                    let candidate = String(s[s.index(after: l)..<r])
+                    if candidate.lowercased().hasPrefix("sip:") {
+                        return candidate
+                    }
+                }
+            }
+        }
+        return activeIMPU
+    }
+
+    private func sendSIPDatagram(_ sipData: Data, label: String) async throws {
+        let outerNH: UInt8 = activeUseIPv6 ? 41 : 4
+        if var gm = activeGm {
+            let udp: Data
+            if activeUseIPv6 {
+                guard let u6 = IPv6UDPPacket.buildUDP(srcIP: activeLocalIP, srcPort: clientPortC, dstIP: activePCSCFIP, dstPort: gm.serverPortS, payload: sipData) else {
+                    throw IMSClientError.missingConfig("构造 Gm IPv6/UDP 失败")
+                }
+                udp = u6
+            } else {
+                let udpLen = UInt16(8 + sipData.count)
+                udp = Data([
+                    UInt8(clientPortC >> 8), UInt8(clientPortC & 0xFF),
+                    UInt8(gm.serverPortS >> 8), UInt8(gm.serverPortS & 0xFF),
+                    UInt8(udpLen >> 8), UInt8(udpLen & 0xFF),
+                    0x00, 0x00
+                ]) + sipData
+            }
+            let gmESP = try gm.wrapESP(udpDatagram: udp)
+            activeGm = gm
+            let frags: [Data]
+            if activeUseIPv6 {
+                frags = IPv6UDPPacket.buildFragments(srcIP: activeLocalIP, dstIP: activePCSCFIP, nextHeader: 50, payload: gmESP, maxPacketBytes: 1280)
+            } else {
+                guard let rawIP = IPv4UDPPacket.buildRawIPv4(srcIP: activeLocalIP, dstIP: activePCSCFIP, proto: 50, payload: gmESP) else {
+                    throw IMSClientError.missingConfig("构造 Gm IPsec IPv4 包失败")
+                }
+                frags = IPv4UDPPacket.fragmentIPv4(rawIP, maxBytesPerFragment: 1276)
+            }
+            try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
+        } else {
+            let frags: [Data]
+            if activeUseIPv6 {
+                guard let udp = IPv6UDPPacket.buildUDP(srcIP: activeLocalIP, srcPort: localPort, dstIP: activePCSCFIP, dstPort: remotePort, payload: sipData) else {
+                    throw IMSClientError.missingConfig("构造 IPv6/UDP 失败")
+                }
+                frags = IPv6UDPPacket.buildFragments(srcIP: activeLocalIP, dstIP: activePCSCFIP, nextHeader: 17, payload: udp, maxPacketBytes: 1280)
+            } else {
+                frags = IPv4UDPPacket.buildFragments(srcIP: activeLocalIP, srcPort: localPort, dstIP: activePCSCFIP, dstPort: remotePort, payload: sipData)
+            }
+            try await session.sendESPPackets(tunnel: tunnel, ipPackets: frags, nextHeader: outerNH, label: label)
+        }
+    }
+
+    private func handleInboundESPPacket(_ espIn: Data) {
+        guard let decapped = try? tunnel.decapsulate(espPacket: espIn) else { return }
+        let innerIP = decapped.payload
+        let rawSIP: Data?
+        if activeUseIPv6, let p6 = IPv6UDPPacket.parsePacket(innerIP) {
+            if p6.nextHeader == 50, let gm = activeGm, let innerUDP = try? gm.unwrapESP(espPacket: p6.payload), innerUDP.count > 8 {
+                rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
+            } else if p6.nextHeader == 17, p6.payload.count > 8 {
+                rawSIP = p6.payload.subdata(in: 8..<p6.payload.count)
+            } else {
+                rawSIP = nil
+            }
+        } else if let raw = IPv4UDPPacket.parseRawIPv4(innerIP), raw.proto == 50, let gm = activeGm,
+                  let innerUDP = try? gm.unwrapESP(espPacket: raw.payload), innerUDP.count > 8 {
+            rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
+        } else if let udp = IPv4UDPPacket.parse(innerIP) {
+            rawSIP = udp.payload
+        } else {
+            rawSIP = nil
+        }
+
+        guard let sipBytes = rawSIP, !sipBytes.isEmpty else { return }
+        let sep = Data("\r\n\r\n".utf8)
+        guard let range = sipBytes.range(of: sep),
+              let headerText = String(data: sipBytes.subdata(in: 0..<range.lowerBound), encoding: .utf8) else {
+            return
+        }
+        let bodyData = sipBytes.subdata(in: range.upperBound..<sipBytes.count)
+        let lines = headerText.components(separatedBy: "\r\n")
+        guard let firstLine = lines.first else { return }
+
+        if firstLine.hasPrefix("SIP/2.0 ") {
+            let parts = firstLine.split(separator: " ", maxSplits: 2)
+            let code = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
+            let reason = parts.count >= 3 ? String(parts[2]) : ""
+            if code > 0 {
+                log("← [IMS RX] \(code) \(reason)")
+            }
+            return
+        }
+
+        var headers: [String: String] = [:]
+        for line in lines.dropFirst() {
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+            }
+        }
+
+        if firstLine.hasPrefix("NOTIFY ") {
+            log("← [IMS RX] NOTIFY")
+            sendSimple200OK(headers: headers)
+            return
+        }
+
+        if firstLine.hasPrefix("MESSAGE ") {
+            sendSimple200OK(headers: headers)
+            let contentType = headers["content-type"]?.lowercased() ?? ""
+            if contentType.contains("vnd.3gpp.sms"), let rp = SMSPDU.parseRPData(bodyData) {
+                if rp.mti == 0x01, let sms = SMSPDU.decodeDeliver(tpdu: rp.tpdu) {
+                    log("📩 收到短信来自 \(sms.sender)：\(sms.text)")
+                    onIncomingSMS?(sms.sender, sms.text)
+                    sendRPAck(msgRef: rp.msgRef)
+                }
+            } else if contentType.contains("text/plain"), let text = String(data: bodyData, encoding: .utf8), !text.isEmpty {
+                let from = extractSIPUser(headers["from"]) ?? "未知号码"
+                log("📩 收到文本消息来自 \(from)：\(text)")
+                onIncomingSMS?(from, text)
+            }
+        }
+    }
+
+    private func sendSimple200OK(headers: [String: String]) {
+        var lines = ["SIP/2.0 200 OK"]
+        for key in ["via", "from", "to", "call-id", "cseq"] {
+            if let val = headers[key] {
+                let title = key.split(separator: "-").map { $0.capitalized }.joined(separator: "-")
+                lines.append("\(title): \(val)")
+            }
+        }
+        lines.append("Content-Length: 0")
+        lines.append("")
+        lines.append("")
+        let data = Data(lines.joined(separator: "\r\n").utf8)
+        Task {
+            try? await sendSIPDatagram(data, label: "SIP 200 OK")
+        }
+    }
+
+    private func sendRPAck(msgRef: UInt8) {
+        let ack = SMSPDU.buildRPAckMS2Net(msgRef: msgRef)
+        let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
+        let viaPort = activeGm != nil ? clientPortS : localPort
+        let branch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
+        let prefURI = preferredIdentityURI()
+        let reqURI = "sip:\(activeHomeDomain)"
+        let headerLines = [
+            "MESSAGE \(reqURI) SIP/2.0",
+            "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
+            "Max-Forwards: 70",
+            "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
+            "To: <\(reqURI)>",
+            "Call-ID: \(UUID().uuidString.lowercased())",
+            "CSeq: 1 MESSAGE",
+            "Content-Type: application/vnd.3gpp.sms",
+            "Content-Length: \(ack.count)",
+            "",
+            ""
+        ]
+        var packet = Data(headerLines.joined(separator: "\r\n").utf8)
+        packet.append(ack)
+        Task {
+            try? await sendSIPDatagram(packet, label: "SIP MESSAGE (RP-ACK)")
+        }
+    }
+
+    private func extractSIPUser(_ fromHeader: String?) -> String? {
+        guard let fromHeader else { return nil }
+        if let start = fromHeader.range(of: "sip:")?.upperBound {
+            let rest = fromHeader[start...]
+            if let end = rest.firstIndex(of: "@") {
+                return String(rest[..<end])
+            }
+        }
+        return nil
     }
 
     private func computeAKAv1MD5Response(
