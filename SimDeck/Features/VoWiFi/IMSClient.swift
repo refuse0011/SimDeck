@@ -141,6 +141,7 @@ final class IMSClient: @unchecked Sendable {
     private var activeIMPU: String = ""
     private var activeAssociatedURI: String?
     private var activeServiceRoute: String?
+    private var activeSecurityVerify: String?
     private var rpMsgRef: UInt8 = 0
     private var onIncomingSMS: (@Sendable (String, String) -> Void)?
     private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?)] = [:]
@@ -365,7 +366,7 @@ final class IMSClient: @unchecked Sendable {
                 if parsed2.statusCode == 200 {
                     let assoc = parsed2.headers["p-associated-uri"]
                     let sroute = parsed2.headers["service-route"]
-                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, gm: gm)
+                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: secServerHeader, gm: gm)
                     return IMSRegistrationResult(
                         statusCode: 200,
                         reason: parsed2.reason,
@@ -395,7 +396,7 @@ final class IMSClient: @unchecked Sendable {
                 if parsed2.statusCode == 200 {
                     let assoc = parsed2.headers["p-associated-uri"]
                     let sroute = parsed2.headers["service-route"]
-                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, gm: nil)
+                    saveActiveContext(localIP: localIP, pcscfIP: pcscfIP, useIPv6: useIPv6, homeDomain: homeDomain, impu: impu, associatedURI: assoc, serviceRoute: sroute, securityVerify: nil, gm: nil)
                     return IMSRegistrationResult(
                         statusCode: 200,
                         reason: parsed2.reason,
@@ -671,6 +672,7 @@ final class IMSClient: @unchecked Sendable {
         impu: String,
         associatedURI: String?,
         serviceRoute: String?,
+        securityVerify: String?,
         gm: GmIPsecParams?
     ) {
         activeLocalIP = localIP
@@ -680,6 +682,7 @@ final class IMSClient: @unchecked Sendable {
         activeIMPU = impu
         activeAssociatedURI = associatedURI
         activeServiceRoute = serviceRoute
+        activeSecurityVerify = securityVerify
         activeGm = gm
     }
 
@@ -706,6 +709,11 @@ final class IMSClient: @unchecked Sendable {
         ]
         if let sr = activeServiceRoute, !sr.isEmpty {
             lines.append("Route: \(sr)")
+        }
+        if let sv = activeSecurityVerify, !sv.isEmpty {
+            lines.append("Require: sec-agree")
+            lines.append("Proxy-Require: sec-agree")
+            lines.append("Security-Verify: \(sv)")
         }
         lines.append("Content-Length: 0")
         lines.append("")
@@ -770,6 +778,11 @@ final class IMSClient: @unchecked Sendable {
         ]
         if let sr = activeServiceRoute, !sr.isEmpty {
             headerLines.append("Route: \(sr)")
+        }
+        if let sv = activeSecurityVerify, !sv.isEmpty {
+            headerLines.append("Require: sec-agree")
+            headerLines.append("Proxy-Require: sec-agree")
+            headerLines.append("Security-Verify: \(sv)")
         }
         headerLines.append("")
         headerLines.append("")
@@ -1034,6 +1047,11 @@ final class IMSClient: @unchecked Sendable {
         ]
         if let sr = activeServiceRoute, !sr.isEmpty {
             headerLines.append("Route: \(sr)")
+        }
+        if let sv = activeSecurityVerify, !sv.isEmpty {
+            headerLines.append("Require: sec-agree")
+            headerLines.append("Proxy-Require: sec-agree")
+            headerLines.append("Security-Verify: \(sv)")
         }
         headerLines.append("")
         headerLines.append("")
