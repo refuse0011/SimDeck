@@ -84,9 +84,9 @@ final class IKEv2Session {
         let privKey = P256.KeyAgreement.PrivateKey()
         let pubRaw = privKey.publicKey.rawRepresentation // 64 bytes: X || Y
 
-        let saInitPacket = buildSAInitRequest(publicKeyXY: pubRaw)
+        let saInitPacket = buildSAInitRequest(publicKeyXY: pubRaw, dhGroup: 19)
         initRequestBytes = saInitPacket
-        log("→ 发送 IKE_SA_INIT (ECP-256 + AES-256/128-CBC + SHA256/SHA1) 至 \(serverIP):\(port)")
+        log("→ 发送 IKE_SA_INIT (宽套件: AES/3DES + SHA256/384/SHA1 + DH 19/20/14/5/2) 至 \(serverIP):\(port)")
 
         let saInitResp = try await exchange(conn: conn, packet: wrapNATT(saInitPacket), label: "IKE_SA_INIT")
         initResponseBytes = saInitResp
@@ -96,7 +96,33 @@ final class IKEv2Session {
         }
 
         spiR = saInitResp.subdata(in: 8..<16)
-        let payloads = parsePayloads(from: saInitResp)
+        var finalSAInitResp = saInitResp
+        var activeDHGroup: UInt16 = 19
+        var priv256: P256.KeyAgreement.PrivateKey? = privKey
+        var priv384: P384.KeyAgreement.PrivateKey? = nil
+
+        var payloads = parsePayloads(from: finalSAInitResp)
+
+        // If ePDG replies INVALID_KE_PAYLOAD asking for DH Group 20 (ECP-384), retry automatically
+        if let invalidKE = payloads.first(where: { $0.type == 41 && $0.body.count >= 6 && readUInt16($0.body, at: 2) == 17 }) {
+            let wantedDH = readUInt16(invalidKE.body, at: 4)
+            log("ℹ️ ePDG 要求切换 DH Group \(wantedDH)")
+            if wantedDH == 20 {
+                let p384 = P384.KeyAgreement.PrivateKey()
+                priv384 = p384
+                priv256 = nil
+                activeDHGroup = 20
+                let retryPkt = buildSAInitRequest(publicKeyXY: p384.publicKey.rawRepresentation, dhGroup: 20)
+                initRequestBytes = retryPkt
+                log("→ 自动重试 IKE_SA_INIT (DH Group 20 / ECP-384)…")
+                finalSAInitResp = try await exchange(conn: conn, packet: wrapNATT(retryPkt), label: "IKE_SA_INIT(DH20)")
+                initResponseBytes = finalSAInitResp
+                spiR = finalSAInitResp.subdata(in: 8..<16)
+                payloads = parsePayloads(from: finalSAInitResp)
+            } else {
+                throw IKEv2SessionError.notifyError("INVALID_KE_PAYLOAD (17) — ePDG 要求 DH Group \(wantedDH)")
+            }
+        }
 
         for p in payloads where p.type == 41 {
             if let errMsg = fatalNotifyDescription(p.body) {
@@ -112,18 +138,22 @@ final class IKEv2Session {
         }
         let dhGroup = readUInt16(kePayload.body, at: 0)
         let peerPubRaw = kePayload.body.subdata(in: 4..<kePayload.body.count)
-        guard dhGroup == 19, peerPubRaw.count == 64 else {
-            throw IKEv2SessionError.invalidResponse("ePDG 返回 DH Group \(dhGroup) (长度 \(peerPubRaw.count)B)，当前版本仅支持 Group 19 (ECP-256)")
-        }
 
         guard let nrPayload = payloads.first(where: { $0.type == 40 }) else {
             throw IKEv2SessionError.invalidResponse("缺少 Nonce(Nr) 载荷")
         }
         nonceR = nrPayload.body
 
-        let peerPub = try P256.KeyAgreement.PublicKey(rawRepresentation: peerPubRaw)
-        let sharedSecret = try privKey.sharedSecretFromKeyAgreement(with: peerPub)
-        let sharedBytes = sharedSecret.withUnsafeBytes { Data($0) }
+        let sharedBytes: Data
+        if activeDHGroup == 19, dhGroup == 19, peerPubRaw.count == 64, let pk = priv256 {
+            let peerPub = try P256.KeyAgreement.PublicKey(rawRepresentation: peerPubRaw)
+            sharedBytes = try pk.sharedSecretFromKeyAgreement(with: peerPub).withUnsafeBytes { Data($0) }
+        } else if activeDHGroup == 20, dhGroup == 20, peerPubRaw.count == 96, let pk = priv384 {
+            let peerPub = try P384.KeyAgreement.PublicKey(rawRepresentation: peerPubRaw)
+            sharedBytes = try pk.sharedSecretFromKeyAgreement(with: peerPub).withUnsafeBytes { Data($0) }
+        } else {
+            throw IKEv2SessionError.invalidResponse("ePDG 返回 DH Group \(dhGroup) (长度 \(peerPubRaw.count)B)，当前仅完成 ECP-256(19)/ECP-384(20)")
+        }
 
         guard let saPayload = payloads.first(where: { $0.type == 33 }) else {
             throw IKEv2SessionError.invalidResponse("缺少 SA 载荷")
@@ -401,16 +431,23 @@ final class IKEv2Session {
 
     // MARK: - Packet builders
 
-    private func buildSAInitRequest(publicKeyXY: Data) -> Data {
-        // Broad 3GPP-compatible proposal: AES-256/128-CBC + PRF-SHA256/SHA1 + INTEG-SHA256/SHA1 + DH Group 19 (ECP-256)
+    private func buildSAInitRequest(publicKeyXY: Data, dhGroup: UInt16 = 19) -> Data {
+        // Broad 3GPP-compatible proposal #1: AES-256/128-CBC + 3DES + PRF-SHA256/384/SHA1 + INTEG-SHA256/384/SHA1 + DH 19/20/14/5/2
         let transforms: [[UInt8]] = [
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x01, 0x00], // ENCR AES-CBC-256
             [0x03, 0x00, 0x00, 0x0C, 0x01, 0x00, 0x00, 0x0C, 0x80, 0x0E, 0x00, 0x80], // ENCR AES-CBC-128
+            [0x03, 0x00, 0x00, 0x08, 0x01, 0x00, 0x00, 0x03],                         // ENCR 3DES
             [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x05],                         // PRF HMAC-SHA2-256
+            [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x06],                         // PRF HMAC-SHA2-384
             [0x03, 0x00, 0x00, 0x08, 0x02, 0x00, 0x00, 0x02],                         // PRF HMAC-SHA1
             [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0C],                         // INTEG HMAC-SHA2-256-128
+            [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x0D],                         // INTEG HMAC-SHA2-384-192
             [0x03, 0x00, 0x00, 0x08, 0x03, 0x00, 0x00, 0x02],                         // INTEG HMAC-SHA1-96
-            [0x00, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x13]                          // DH Group 19 (ECP-256)
+            [0x03, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x13],                         // DH Group 19 (ECP-256)
+            [0x03, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x14],                         // DH Group 20 (ECP-384)
+            [0x03, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x0E],                         // DH Group 14 (MODP-2048)
+            [0x03, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x05],                         // DH Group 5 (MODP-1536)
+            [0x00, 0x00, 0x00, 0x08, 0x04, 0x00, 0x00, 0x02]                          // DH Group 2 (MODP-1024)
         ]
         var prop = Data()
         let propLen = 8 + transforms.reduce(0) { $0 + $1.count }
@@ -426,7 +463,7 @@ final class IKEv2Session {
         var ke = Data()
         let keLen = 8 + publicKeyXY.count
         ke.append(contentsOf: [40, 0x00, UInt8((keLen >> 8) & 0xFF), UInt8(keLen & 0xFF)])
-        ke.append(contentsOf: [0x00, 0x13, 0x00, 0x00]) // Group 19
+        ke.append(contentsOf: [UInt8((dhGroup >> 8) & 0xFF), UInt8(dhGroup & 0xFF), 0x00, 0x00])
         ke.append(publicKeyXY)
 
         var ni = Data()

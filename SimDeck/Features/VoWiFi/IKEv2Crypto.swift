@@ -90,17 +90,17 @@ enum AESCBCHelper {
 
 struct NegotiatedSuite: Equatable {
     var encrKeyBytes: Int = 32   // 16 (AES-128-CBC) or 32 (AES-256-CBC)
-    var prfAlg: UInt16 = 5       // 2=HMAC-SHA1, 5=HMAC-SHA2-256
-    var integAlg: UInt16 = 12    // 2=HMAC-SHA1-96, 12=HMAC-SHA2-256-128
+    var prfAlg: UInt16 = 5       // 2=HMAC-SHA1, 5=HMAC-SHA2-256, 6=HMAC-SHA2-384
+    var integAlg: UInt16 = 12    // 2=HMAC-SHA1-96, 12=HMAC-SHA2-256-128, 13=HMAC-SHA2-384-192
 
-    var prfKeyBytes: Int { prfAlg == 2 ? 20 : 32 }
-    var integKeyBytes: Int { integAlg == 2 ? 20 : 32 }
-    var icvBytes: Int { integAlg == 2 ? 12 : 16 }
+    var prfKeyBytes: Int { prfAlg == 2 ? 20 : (prfAlg == 6 ? 48 : 32) }
+    var integKeyBytes: Int { integAlg == 2 ? 20 : (integAlg == 13 ? 48 : 32) }
+    var icvBytes: Int { integAlg == 2 ? 12 : (integAlg == 13 ? 24 : 16) }
 
     var summary: String {
         let enc = encrKeyBytes == 16 ? "AES-128-CBC" : "AES-256-CBC"
-        let prf = prfAlg == 2 ? "PRF-SHA1" : "PRF-SHA256"
-        let int = integAlg == 2 ? "SHA1-96" : "SHA256-128"
+        let prf = prfAlg == 2 ? "PRF-SHA1" : (prfAlg == 6 ? "PRF-SHA384" : "PRF-SHA256")
+        let int = integAlg == 2 ? "SHA1-96" : (integAlg == 13 ? "SHA384-192" : "SHA256-128")
         return "\(enc) / \(prf) / \(int)"
     }
 }
@@ -119,6 +119,8 @@ struct IKEv2Keys {
         let symKey = SymmetricKey(data: key)
         if alg == 2 {
             return Data(HMAC<Insecure.SHA1>.authenticationCode(for: data, using: symKey))
+        } else if alg == 6 || alg == 13 {
+            return Data(HMAC<SHA384>.authenticationCode(for: data, using: symKey))
         }
         return Data(HMAC<SHA256>.authenticationCode(for: data, using: symKey))
     }
@@ -129,7 +131,8 @@ struct IKEv2Keys {
 
     static func computeICV(alg: UInt16, key: Data, data: Data) -> Data {
         let full = prf(alg: alg, key: key, data: data)
-        return full.prefix(alg == 2 ? 12 : 16)
+        let len = alg == 2 ? 12 : (alg == 13 ? 24 : 16)
+        return full.prefix(len)
     }
 
     static func hmacSHA256_128(key: Data, data: Data) -> Data {
