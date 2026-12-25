@@ -408,6 +408,9 @@ final class IKEv2Session {
             innerIPv4 = cfg.innerIPv4
             dns = cfg.dns
             pcscf = cfg.pcscf
+            log("   CP 属性: \(cfg.summary)")
+        } else {
+            log("   CP 属性: <missing>")
         }
         var espSuite = NegotiatedSuite(encrKeyBytes: chosenSuite.encrKeyBytes, prfAlg: chosenSuite.prfAlg, integAlg: chosenSuite.integAlg)
         if let sa2 = finalResp.first(where: { $0.type == 33 }), sa2.body.count >= 12 {
@@ -1044,10 +1047,11 @@ final class IKEv2Session {
         return out
     }
 
-    private func parseCFGReply(_ data: Data) -> (innerIPv4: String, dns: [String], pcscf: [String]) {
+    private func parseCFGReply(_ data: Data) -> (innerIPv4: String, dns: [String], pcscf: [String], summary: String) {
         var inner = ""
         var dns: [String] = []
         var pcscf: [String] = []
+        var desc: [String] = []
         var offset = 4 // skip CFG_REPLY header
         while offset + 4 <= data.count {
             let type = readUInt16(data, at: offset)
@@ -1058,12 +1062,15 @@ final class IKEv2Session {
             offset += len
             if len == 4 {
                 let ip = val.map { String($0) }.joined(separator: ".")
+                desc.append("\(type)=\(ip)")
                 if type == 1 { inner = ip }
                 else if type == 3 { dns.append(ip) }
                 else if type == 16384 || type == 20 { pcscf.append(ip) }
+            } else {
+                desc.append("\(type)(\(len)B)=\(hex(val))")
             }
         }
-        return (inner, dns, pcscf)
+        return (inner, dns, pcscf, desc.isEmpty ? "<empty>" : desc.joined(separator: ", "))
     }
 
     private func fatalNotifyDescription(_ body: Data) -> String? {
