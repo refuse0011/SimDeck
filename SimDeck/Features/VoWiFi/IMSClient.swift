@@ -144,6 +144,7 @@ final class IMSClient: @unchecked Sendable {
     private var rpMsgRef: UInt8 = 0
     private var onIncomingSMS: (@Sendable (String, String) -> Void)?
     private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?)] = [:]
+    private var recentSMSFingerprints: [String: Date] = [:]
 
     init(
         session: IKEv2Session,
@@ -918,6 +919,10 @@ final class IMSClient: @unchecked Sendable {
             let reason = parts.count >= 3 ? String(parts[2]) : ""
             if code > 0 {
                 log("← [IMS RX] \(code) \(reason)")
+                if code >= 400 {
+                    let preview = headerText.replacingOccurrences(of: "\r\n", with: " | ").prefix(260)
+                    log("   [IMS 详情] \(preview)")
+                }
             }
             return
         }
@@ -940,16 +945,37 @@ final class IMSClient: @unchecked Sendable {
         if firstLine.hasPrefix("MESSAGE ") {
             sendSimple200OK(headers: headers)
             let contentType = headers["content-type"]?.lowercased() ?? ""
-            if contentType.contains("vnd.3gpp.sms"), let rp = SMSPDU.parseRPData(bodyData) {
-                if rp.mti == 0x01, let sms = SMSPDU.decodeDeliver(tpdu: rp.tpdu) {
-                    log("📩 收到短信来自 \(sms.sender)：\(sms.text)")
-                    onIncomingSMS?(sms.sender, sms.text)
-                    sendRPAck(msgRef: rp.msgRef, replyToHeader: headers["from"], callIDHeader: headers["call-id"])
+            if contentType.contains("vnd.3gpp.sms"), let rp = SMSPDU.parseRP(bodyData) {
+                switch rp.mti {
+                case 0x01:
+                    if let sms = SMSPDU.decodeDeliver(tpdu: rp.tpdu) {
+                        let fp = "\(rp.msgRef)|\(sms.sender)|\(sms.text)"
+                        let now = Date()
+                        let isDuplicate = recentSMSFingerprints[fp].map { now.timeIntervalSince($0) < 300 } ?? false
+                        recentSMSFingerprints[fp] = now
+                        if !isDuplicate {
+                            log("📩 收到短信来自 \(sms.sender)：\(sms.text)")
+                            onIncomingSMS?(sms.sender, sms.text)
+                        } else {
+                            log("ℹ️ 忽略重复推送的短信 (msgRef=\(rp.msgRef), \(sms.sender))")
+                        }
+                        sendRPAck(msgRef: rp.msgRef, replyToHeader: headers["from"], callIDHeader: headers["call-id"])
+                    } else {
+                        log("⚠️ 收到 RP-DATA (msgRef=\(rp.msgRef)) 但 SMS-DELIVER 解码失败 (\(rp.tpdu.count)B)")
+                    }
+                case 0x03:
+                    log("✅ 短信已送达 SMSC (RP-ACK msgRef=\(rp.msgRef))")
+                case 0x05:
+                    log("❌ 短信被 SMSC 拒绝 (RP-ERROR msgRef=\(rp.msgRef), cause=\(rp.cause.map(String.init) ?? "unknown"))")
+                default:
+                    log("ℹ️ 收到 3GPP SMS 控制帧 mti=0x\(String(format: "%02X", rp.mti)) ref=\(rp.msgRef) (\(bodyData.count)B)")
                 }
             } else if contentType.contains("text/plain"), let text = String(data: bodyData, encoding: .utf8), !text.isEmpty {
                 let from = extractSIPUser(headers["from"]) ?? "未知号码"
                 log("📩 收到文本消息来自 \(from)：\(text)")
                 onIncomingSMS?(from, text)
+            } else {
+                log("ℹ️ 收到未识别 MESSAGE ct=\(contentType) len=\(bodyData.count)B")
             }
         }
     }
@@ -990,7 +1016,10 @@ final class IMSClient: @unchecked Sendable {
             "From: <\(prefURI)>;tag=\(String(UUID().uuidString.prefix(8)).lowercased())",
             "To: <\(reqURI)>",
             "Call-ID: \(callIDHeader ?? UUID().uuidString.lowercased())",
-            "CSeq: 2 MESSAGE",
+            "CSeq: 1 MESSAGE",
+            "P-Preferred-Identity: <\(prefURI)>",
+            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
+            "Request-Disposition: no-fork",
             "Content-Type: application/vnd.3gpp.sms",
             "Content-Length: \(ack.count)"
         ]

@@ -13,35 +13,48 @@ enum SMSPDU {
         let tpdu: Data
     }
 
+    struct ParsedRP {
+        let mti: UInt8
+        let msgRef: UInt8
+        let cause: UInt8?
+        let tpdu: Data
+    }
+
     // MARK: - RP-LAYER (TS 24.011)
 
-    /// Parse RP-DATA (MTI=0x01 network→MS, 0x00 MS→network) and extract TPDU.
-    static func parseRPData(_ data: Data) -> ParsedRPData? {
-        guard data.count >= 4 else { return nil }
+    /// Parse RP-DATA (0x01/0x00), RP-ACK (0x03/0x02), or RP-ERROR (0x05/0x04).
+    static func parseRP(_ data: Data) -> ParsedRP? {
+        guard data.count >= 2 else { return nil }
         let bytes = [UInt8](data)
         let mti = bytes[0]
         let ref = bytes[1]
-        guard mti == 0x01 || mti == 0x00 else { return nil }
-
+        if mti == 0x02 || mti == 0x03 {
+            return ParsedRP(mti: mti, msgRef: ref, cause: nil, tpdu: Data())
+        }
+        if mti == 0x04 || mti == 0x05 {
+            // RP-Cause LV: bytes[2] = len, bytes[3] = cause value
+            let cause: UInt8? = (bytes.count >= 4 && bytes[2] >= 1) ? (bytes[3] & 0x7F) : nil
+            return ParsedRP(mti: mti, msgRef: ref, cause: cause, tpdu: Data())
+        }
+        guard mti == 0x01 || mti == 0x00, bytes.count >= 4 else { return nil }
         var idx = 2
-        // RP-Originator Address (LV)
+        let origLen = Int(bytes[idx]); idx += 1 + origLen
         guard idx < bytes.count else { return nil }
-        let origLen = Int(bytes[idx])
-        idx += 1 + origLen
-        // RP-Destination Address (LV)
-        guard idx < bytes.count else { return nil }
-        let destLen = Int(bytes[idx])
-        idx += 1 + destLen
-        // RP-User-Data (IEI=0x41 optional in some variants, usually direct LV)
+        let destLen = Int(bytes[idx]); idx += 1 + destLen
         guard idx < bytes.count else { return nil }
         if bytes[idx] == 0x41 {
             idx += 1
             guard idx < bytes.count else { return nil }
         }
-        let udLen = Int(bytes[idx])
-        idx += 1
+        let udLen = Int(bytes[idx]); idx += 1
         guard idx + udLen <= bytes.count else { return nil }
-        return ParsedRPData(mti: mti, msgRef: ref, tpdu: Data(bytes[idx..<(idx + udLen)]))
+        return ParsedRP(mti: mti, msgRef: ref, cause: nil, tpdu: Data(bytes[idx..<(idx + udLen)]))
+    }
+
+    /// Parse RP-DATA (MTI=0x01 network→MS, 0x00 MS→network) and extract TPDU.
+    static func parseRPData(_ data: Data) -> ParsedRPData? {
+        guard let p = parseRP(data), p.mti == 0x01 || p.mti == 0x00 else { return nil }
+        return ParsedRPData(mti: p.mti, msgRef: p.msgRef, tpdu: p.tpdu)
     }
 
     /// Build RP-DATA (MS→Network) wrapping an SMS-SUBMIT TPDU.
