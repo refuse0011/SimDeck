@@ -173,15 +173,17 @@ final class IMSClient: @unchecked Sendable {
     private var activeCallAutoProbeEnabled: Bool = false
     private var activeCallDTMFPT: UInt8 = 101
     private var activeCallDTMFRate: Int = 8000
+    private var activeCallEarlyMediaStarted: Bool = false
+    private var activeCallMediaKey: String = ""
     private var rtpTxCount: Int = 0
     private var rtpRxCount: Int = 0
 
-    private enum SDPProbeProfile: CaseIterable {
-        case oa0
-        case oa1Mode
-        case avpfOA0
-        case amrNBOA0
-        case savpProbe
+    private enum SDPProbeProfile: Int, CaseIterable {
+        case oa0 = 0
+        case oa1Mode = 1
+        case avpfOA0 = 2
+        case amrNBOA0 = 3
+        case savpProbe = 4
 
         var label: String {
             switch self {
@@ -191,6 +193,20 @@ final class IMSClient: @unchecked Sendable {
             case .amrNBOA0: return "AMR-NB only (oa=0)"
             case .savpProbe: return "RTP/SAVP SRTP探测"
             }
+        }
+
+        static func ordered(forPLMN plmn: String) -> [SDPProbeProfile] {
+            let key = "simdeck.sdp_profile.\(plmn)"
+            if let savedRaw = UserDefaults.standard.object(forKey: key) as? Int,
+               let preferred = SDPProbeProfile(rawValue: savedRaw) {
+                return [preferred] + allCases.filter { $0 != preferred }
+            }
+            return Array(allCases)
+        }
+
+        static func savePreferred(_ profile: SDPProbeProfile, forPLMN plmn: String) {
+            guard !plmn.isEmpty else { return }
+            UserDefaults.standard.set(profile.rawValue, forKey: "simdeck.sdp_profile.\(plmn)")
         }
     }
 
@@ -836,7 +852,7 @@ final class IMSClient: @unchecked Sendable {
             throw IMSClientError.missingConfig("请输入有效的拨号号码")
         }
 
-        let profiles = SDPProbeProfile.allCases
+        let profiles = SDPProbeProfile.ordered(forPLMN: identity.plmn)
         let profile = profiles[min(max(0, probeIndex), profiles.count - 1)]
 
         let newCallID = UUID().uuidString.lowercased()
@@ -899,6 +915,8 @@ final class IMSClient: @unchecked Sendable {
             activeCallNumber = cleanDest
             activeCallConnected = false
             activeCallIsIncoming = false
+            activeCallEarlyMediaStarted = false
+            activeCallMediaKey = ""
             activeCallRecordRoute = nil
             activeIncomingInviteHeaders = nil
             activeCallProbeIndex = probeIndex
@@ -1104,6 +1122,8 @@ final class IMSClient: @unchecked Sendable {
             activeCallLocalRTPPort = 0
             activeCallConnected = false
             activeCallIsIncoming = false
+            activeCallEarlyMediaStarted = false
+            activeCallMediaKey = ""
             activeIncomingInviteHeaders = nil
             activeCallAutoProbeEnabled = false
             return (tx, rx, had, cancelledID)
@@ -1135,6 +1155,7 @@ final class IMSClient: @unchecked Sendable {
             return (activeCallLocalRTPPort, activeLocalIP, activeUseIPv6)
         }
 
+        rtpEngine.stop()
         rtpEngine.start(codec: codec) { [weak self] rtpPacket in
             guard let self else { return }
             self.sendRTPPacket(rtpPacket, localIP: params.localIP, localPort: params.localRTP, remoteIP: remoteIP, remotePort: remotePort, useIPv6: params.useIPv6)
@@ -1750,32 +1771,52 @@ final class IMSClient: @unchecked Sendable {
         let origCSeq = activeCallCSeq
         let origBranch = activeCallBranch
         let alreadyConnected = activeCallConnected
+        let earlyMediaStarted = activeCallEarlyMediaStarted
+        let mediaKey = activeCallMediaKey
         let probeIdx = activeCallProbeIndex
         let autoProbe = activeCallAutoProbeEnabled
+        let orderedProfiles = SDPProbeProfile.ordered(forPLMN: identity.plmn)
+        let curProfile = orderedProfiles[min(probeIdx, orderedProfiles.count - 1)]
+        let nextMediaKey = "\(remoteIP):\(remotePort):\(codec.kind.rawValue):\(codec.payloadType):\(codec.octetAligned)"
 
         if code == 200 && !alreadyConnected {
             activeCallConnected = true
         }
+        let shouldStartEarly = (code == 183 || code == 180) && !remoteIP.isEmpty && remotePort > 0 && (!earlyMediaStarted || mediaKey != nextMediaKey)
+        let shouldStartConnected = (code == 200 && !alreadyConnected) && (!earlyMediaStarted || mediaKey != nextMediaKey)
+        if shouldStartEarly || shouldStartConnected {
+            activeCallEarlyMediaStarted = true
+            activeCallMediaKey = nextMediaKey
+        }
         callLock.unlock()
 
         if code == 180 || code == 183 {
+            SDPProbeProfile.savePreferred(curProfile, forPLMN: identity.plmn)
             let sdpInfo = !remoteIP.isEmpty ? " SDP=\(remoteIP):\(remotePort) \(codec.displayName)" : ""
             let reqHdr = headers["require"].map { " Require=\($0)" } ?? ""
-            let label = SDPProbeProfile.allCases[min(probeIdx, SDPProbeProfile.allCases.count - 1)].label
-            log("📞 对方振铃中 (\(code) \(reason)) [命中: \(label)]\(sdpInfo)\(reqHdr)")
+            log("📞 对方振铃中 (\(code) \(reason)) [命中: \(curProfile.label)]\(sdpInfo)\(reqHdr)")
+            if shouldStartEarly {
+                log("   🔊 启动早媒体回铃音 (\(codec.displayName))")
+                startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, codec: codec)
+            }
             cb?(.ringing(number))
             return
         }
 
         if code == 200 && !alreadyConnected {
+            SDPProbeProfile.savePreferred(curProfile, forPLMN: identity.plmn)
             sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: nil)
-            log("✅ 呼叫已接通，启动 \(codec.displayName) RTP (\(remoteIP):\(remotePort))")
-            startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, codec: codec)
+            if shouldStartConnected {
+                log("✅ 呼叫已接通，启动 \(codec.displayName) RTP (\(remoteIP):\(remotePort))")
+                startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, codec: codec)
+            } else {
+                log("✅ 呼叫已接通（无缝衔接早媒体 RTP \(remoteIP):\(remotePort)）")
+            }
             cb?(.connected(number, Date()))
             return
         }
 
-        if code == 488 && autoProbe && probeIdx + 1 < SDPProbeProfile.allCases.count {
+        if code == 488 && autoProbe && probeIdx + 1 < orderedProfiles.count {
             let shouldRetry = withCallLock { () -> Bool in
                 guard activeCallID == callIDVal && activeCallAutoProbeEnabled else { return false }
                 activeCallAutoProbeEnabled = false
@@ -1783,8 +1824,7 @@ final class IMSClient: @unchecked Sendable {
             }
             sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: origBranch)
             guard shouldRetry else { return }
-            let curLabel = SDPProbeProfile.allCases[probeIdx].label
-            log("ℹ️ 探测 [\(curLabel)] 返回 488，自动切换下一种 SDP 配置重试…")
+            log("ℹ️ 探测 [\(curProfile.label)] 返回 488，自动切换下一种 SDP 配置重试…")
             Task { [weak self] in
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 guard let self else { return }

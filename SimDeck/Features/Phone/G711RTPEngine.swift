@@ -25,6 +25,13 @@ final class G711RTPEngine: @unchecked Sendable {
     private var amrWBEnc: UnsafeMutableRawPointer?
     private var amrWBDec: UnsafeMutableRawPointer?
 
+    // Lightweight RTP jitter buffer (reorder out-of-order packets, 60ms prebuffer, 240ms cap)
+    private var jitterPackets: [(seq: UInt16, pt: UInt8, payload: [UInt8])] = []
+    private var lastPlayedSeq: UInt16?
+    private var jitterPrimed = false
+    private let jitterTargetFrames = 3
+    private let jitterMaxFrames = 12
+
     // Speech bit counts per Frame Type (RFC 4867 / 3GPP TS 26.101 & TS 26.201)
     private static let amrNBBits: [Int] = [95, 103, 118, 134, 148, 159, 204, 244, 39]
     private static let amrWBBits: [Int] = [132, 177, 253, 285, 317, 365, 397, 461, 477, 40]
@@ -38,6 +45,9 @@ final class G711RTPEngine: @unchecked Sendable {
         self.codec = codec
         self.onOutboundRTP = onOutboundRTP
         self.outboundAccumulator.removeAll(keepingCapacity: true)
+        self.jitterPackets.removeAll(keepingCapacity: true)
+        self.lastPlayedSeq = nil
+        self.jitterPrimed = false
         switch codec.kind {
         case .amrNB:
             amrNBEnc = Encoder_Interface_init(0)
@@ -176,6 +186,7 @@ final class G711RTPEngine: @unchecked Sendable {
         let cc = Int(b[0] & 0x0F)
         let hasExt = (b[0] & 0x10) != 0
         let pt = b[1] & 0x7F
+        let pktSeq = (UInt16(b[2]) << 8) | UInt16(b[3])
 
         var headerLen = 12 + cc * 4
         if hasExt, rtpPacket.count >= headerLen + 4 {
@@ -185,6 +196,7 @@ final class G711RTPEngine: @unchecked Sendable {
         guard rtpPacket.count > headerLen else { return }
         let payload = Array(b[headerLen...])
 
+        var toPlay: [(pt: UInt8, payload: [UInt8])] = []
         lock.lock()
         let running = isRunning
         let p = player
@@ -192,39 +204,75 @@ final class G711RTPEngine: @unchecked Sendable {
         let activeCodec = codec
         let nbDec = amrNBDec
         let wbDec = amrWBDec
-        lock.unlock()
-        guard running, let p, let fmt else { return }
 
-        var decodedChunks: [[Int16]] = []
-        if pt == 0 || pt == 8 {
-            var samples = [Int16](repeating: 0, count: payload.count)
-            for i in 0..<payload.count {
-                samples[i] = (pt == 8) ? Self.alawToLinear(payload[i]) : Self.ulawToLinear(payload[i])
-            }
-            decodedChunks.append(samples)
-        } else if pt == activeCodec.payloadType && (activeCodec.kind == .amrNB || activeCodec.kind == .amrWB) {
-            let isWB = (activeCodec.kind == .amrWB)
-            let frames = Self.unpackRFC4867(payload: payload, isWideband: isWB, octetAligned: activeCodec.octetAligned)
-            for frame in frames where !frame.isEmpty {
-                var outPCM = [Int16](repeating: 0, count: isWB ? 320 : 160)
-                if isWB, let wbDec {
-                    frame.withUnsafeBufferPointer { inPtr in
-                        outPCM.withUnsafeMutableBufferPointer { outPtr in
-                            D_IF_decode(wbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
+        if running {
+            // Drop duplicate or severely stale packets using wrap-safe 16-bit sequence delta
+            let isStale: Bool = {
+                guard let last = lastPlayedSeq else { return false }
+                let delta = Int16(bitPattern: pktSeq &- last)
+                return delta <= 0 && delta > -2000
+            }()
+            if !isStale && !jitterPackets.contains(where: { $0.seq == pktSeq }) {
+                jitterPackets.append((seq: pktSeq, pt: pt, payload: payload))
+                jitterPackets.sort { Int16(bitPattern: $0.seq &- $1.seq) < 0 }
+                if !jitterPrimed && jitterPackets.count >= jitterTargetFrames {
+                    jitterPrimed = true
+                }
+                if jitterPrimed {
+                    // Drain in-order head frames (and force-drain if buffer exceeds max cap)
+                    while !jitterPackets.isEmpty {
+                        let head = jitterPackets[0]
+                        if let last = lastPlayedSeq {
+                            let step = Int16(bitPattern: head.seq &- last)
+                            if step == 1 || jitterPackets.count > jitterMaxFrames {
+                                jitterPackets.removeFirst()
+                                lastPlayedSeq = head.seq
+                                toPlay.append((head.pt, head.payload))
+                            } else {
+                                break
+                            }
+                        } else {
+                            jitterPackets.removeFirst()
+                            lastPlayedSeq = head.seq
+                            toPlay.append((head.pt, head.payload))
                         }
                     }
-                    decodedChunks.append(outPCM)
-                } else if !isWB, let nbDec {
-                    frame.withUnsafeBufferPointer { inPtr in
-                        outPCM.withUnsafeMutableBufferPointer { outPtr in
-                            Decoder_Interface_Decode(nbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
-                        }
-                    }
-                    decodedChunks.append(outPCM)
                 }
             }
-        } else {
-            return
+        }
+        lock.unlock()
+        guard running, let p, let fmt, !toPlay.isEmpty else { return }
+
+        var decodedChunks: [[Int16]] = []
+        for item in toPlay {
+            if item.pt == 0 || item.pt == 8 {
+                var samples = [Int16](repeating: 0, count: item.payload.count)
+                for i in 0..<item.payload.count {
+                    samples[i] = (item.pt == 8) ? Self.alawToLinear(item.payload[i]) : Self.ulawToLinear(item.payload[i])
+                }
+                decodedChunks.append(samples)
+            } else if item.pt == activeCodec.payloadType && (activeCodec.kind == .amrNB || activeCodec.kind == .amrWB) {
+                let isWB = (activeCodec.kind == .amrWB)
+                let frames = Self.unpackRFC4867(payload: item.payload, isWideband: isWB, octetAligned: activeCodec.octetAligned)
+                for frame in frames where !frame.isEmpty {
+                    var outPCM = [Int16](repeating: 0, count: isWB ? 320 : 160)
+                    if isWB, let wbDec {
+                        frame.withUnsafeBufferPointer { inPtr in
+                            outPCM.withUnsafeMutableBufferPointer { outPtr in
+                                D_IF_decode(wbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
+                            }
+                        }
+                        decodedChunks.append(outPCM)
+                    } else if !isWB, let nbDec {
+                        frame.withUnsafeBufferPointer { inPtr in
+                            outPCM.withUnsafeMutableBufferPointer { outPtr in
+                                Decoder_Interface_Decode(nbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
+                            }
+                        }
+                        decodedChunks.append(outPCM)
+                    }
+                }
+            }
         }
 
         for samples in decodedChunks where !samples.isEmpty {
@@ -258,6 +306,9 @@ final class G711RTPEngine: @unchecked Sendable {
         amrWBEnc = nil
         amrWBDec = nil
         outboundAccumulator.removeAll()
+        jitterPackets.removeAll()
+        lastPlayedSeq = nil
+        jitterPrimed = false
         lock.unlock()
 
         if let eng { eng.inputNode.removeTap(onBus: 0) }

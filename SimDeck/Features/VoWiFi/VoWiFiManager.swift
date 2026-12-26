@@ -1,5 +1,7 @@
 import Foundation
 import AVFoundation
+import AudioToolbox
+import UserNotifications
 
 @MainActor
 final class VoWiFiManager: ObservableObject {
@@ -49,6 +51,7 @@ final class VoWiFiManager: ObservableObject {
     private var pendingCallDirection: VoWiFiCallRecord.Direction = .outgoing
     private var pendingCallStartDate: Date?
     private var callEndedResetTask: Task<Void, Never>?
+    private var incomingRingTask: Task<Void, Never>?
     private let callHistoryKey = "simdeck.call_history.v1"
     private static let customIMEIKey = "simdeck.custom_imei.v1"
 
@@ -479,9 +482,12 @@ final class VoWiFiManager: ObservableObject {
             pendingCallStartDate = nil
             isCallMuted = false
             isCallSpeaker = false
+            startIncomingRingAndNotification(caller: number)
         case .connected(_, let start):
+            stopIncomingRing()
             pendingCallStartDate = start
         case .ended:
+            stopIncomingRing()
             if !pendingCallNumber.isEmpty {
                 let dur = pendingCallStartDate.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
                 let dir: VoWiFiCallRecord.Direction = (pendingCallDirection == .incoming && dur == 0) ? .missed : pendingCallDirection
@@ -504,6 +510,51 @@ final class VoWiFiManager: ObservableObject {
             break
         }
         callState = newState
+    }
+
+    private func startIncomingRingAndNotification(caller: String) {
+        stopIncomingRing()
+        let lineBadge = ProfileMetadataStore.shared.lineBadge(
+            forPhoneNumber: currentPhoneNumber,
+            plmn: currentPLMN,
+            fallbackDisplay: currentPhoneNumber
+        )
+        // Fire immediate local notification (works when app is in background with keepalive active)
+        let center = UNUserNotificationCenter.current()
+        center.getNotificationSettings { settings in
+            let deliver = {
+                let content = UNMutableNotificationContent()
+                content.title = "VoWiFi 来电"
+                content.body = lineBadge.isEmpty ? "\(caller) 正在呼叫…" : "\(caller) → \(lineBadge)"
+                content.sound = .default
+                if #available(iOS 15.0, *) {
+                    content.interruptionLevel = .timeSensitive
+                }
+                let req = UNNotificationRequest(identifier: "simdeck.incoming_call", content: content, trigger: nil)
+                center.add(req, withCompletionHandler: nil)
+            }
+            if settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional {
+                deliver()
+            } else if settings.authorizationStatus == .notDetermined {
+                center.requestAuthorization(options: [.alert, .sound, .badge]) { granted, _ in
+                    if granted { deliver() }
+                }
+            }
+        }
+        // Subtle repeating ring/vibrate loop while incoming call is unanswered
+        incomingRingTask = Task { @MainActor in
+            while !Task.isCancelled {
+                AudioServicesPlaySystemSound(1005)
+                AudioServicesPlaySystemSound(kSystemSoundID_Vibrate)
+                try? await Task.sleep(nanoseconds: 2_200_000_000)
+            }
+        }
+    }
+
+    private func stopIncomingRing() {
+        incomingRingTask?.cancel()
+        incomingRingTask = nil
+        UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ["simdeck.incoming_call"])
     }
 
     private func scheduleCallIdleReset() {
@@ -558,6 +609,7 @@ final class VoWiFiManager: ObservableObject {
     }
 
     private func handleUnexpectedDisconnect(reason: String) {
+        stopIncomingRing()
         callEndedResetTask?.cancel()
         callState = .idle
         pendingCallNumber = ""
@@ -583,6 +635,7 @@ final class VoWiFiManager: ObservableObject {
     }
 
     func stop() {
+        stopIncomingRing()
         callEndedResetTask?.cancel()
         callState = .idle
         pendingCallNumber = ""
