@@ -12,7 +12,11 @@ final class VoWiFiManager: ObservableObject {
     @Published var customIMSDomain = ""
     @Published var customPCSCFOverride = ""
     @Published var customAPN = "ims"
-    @Published var customIMEI = ""
+    @Published var customIMEI = "" {
+        didSet {
+            UserDefaults.standard.set(customIMEI, forKey: Self.customIMEIKey)
+        }
+    }
     @Published var customSMSC = ""
     @Published var keepaliveSeconds = 20
     @Published var useDoHBypassFakeIP = false
@@ -46,8 +50,10 @@ final class VoWiFiManager: ObservableObject {
     private var pendingCallStartDate: Date?
     private var callEndedResetTask: Task<Void, Never>?
     private let callHistoryKey = "simdeck.call_history.v1"
+    private static let customIMEIKey = "simdeck.custom_imei.v1"
 
     init() {
+        customIMEI = UserDefaults.standard.string(forKey: Self.customIMEIKey) ?? ""
         loadCallHistory()
     }
 
