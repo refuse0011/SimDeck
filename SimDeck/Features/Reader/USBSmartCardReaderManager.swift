@@ -547,7 +547,11 @@ final class USBSmartCardReaderManager: ObservableObject {
             )
             let authServerResp = try await Self.sendES10(card: card, payload: authServerCmd, label: "AuthSrv", logs: &stepLogs)
             for l in stepLogs.suffix(8) { appendLog("   \(l)") }
-            if let errNode = BERTLV.parse(authServerResp).first(where: { $0.tag == 0xBF38 })?.first(tag: 0xA1) {
+            appendLog("   AuthSrv head: \(Self.hexPreview(authServerResp, maxBytes: 24))")
+            appendLog("   AuthSrv tail: \(authServerResp.suffix(8).map { String(format: "%02X", $0) }.joined(separator: " "))")
+            let authRespNodes = BERTLV.parse(authServerResp)
+            appendLog("   AuthSrv root tags: \(authRespNodes.map { String(format: "0x%X(%dB)", $0.tag, $0.value.count) }.joined(separator: ", "))")
+            if let errNode = authRespNodes.first(where: { $0.tag == 0xBF38 })?.first(tag: 0xA1) {
                 throw EUICCError.downloadFailed("AuthenticateServer 失败：\(Self.hexPreview(errNode.value))")
             }
 
