@@ -210,7 +210,7 @@ final class ES9Client {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         log?("ES9 POST \(urlString) (pendingNotification=\(pendingNotification.count)B)")
-        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        let bodyData = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         do {
             let (data, response) = try await session.data(for: request)
             if let http = response as? HTTPURLResponse {
@@ -419,7 +419,7 @@ final class ES9Client {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("gsma-rsp-lpad", forHTTPHeaderField: "User-Agent")
         request.setValue("gsma/rsp/v2.2.0", forHTTPHeaderField: "X-Admin-Protocol")
-        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        let bodyData = try JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])
         request.httpBody = bodyData
         delegate.logHandler?("ES9 POST \(urlString) (body=\(bodyData.count)B)")
 
