@@ -3,10 +3,13 @@ import SwiftUI
 struct MessagesView: View {
     @ObservedObject var voWiFiManager: VoWiFiManager
     @ObservedObject var smsStore: SMSStore
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
 
     @State private var showingCompose = false
     @State private var recipient = ""
     @State private var draftText = ""
+    @State private var quickReplyConv: SMSConversation?
+    @State private var quickReplyText = ""
 
     private var isVoWiFiReady: Bool {
         voWiFiManager.imsRegistration != nil
@@ -54,11 +57,16 @@ struct MessagesView: View {
                         .listRowBackground(Color.clear)
                     } else {
                         ForEach(smsStore.conversations) { conv in
+                            let lineBadge = metadataStore.lineBadge(
+                                forPhoneNumber: conv.recipient,
+                                plmn: conv.plmn,
+                                fallbackDisplay: conv.recipientDisplay
+                            )
                             NavigationLink {
                                 SMSThreadView(
                                     peer: conv.peer,
                                     recipient: conv.recipient,
-                                    recipientDisplay: conv.recipientDisplay,
+                                    recipientDisplay: lineBadge.isEmpty ? conv.recipientDisplay : lineBadge,
                                     voWiFiManager: voWiFiManager,
                                     smsStore: smsStore
                                 )
@@ -68,7 +76,9 @@ struct MessagesView: View {
                                         Circle()
                                             .fill(Color.accentColor.opacity(0.12))
                                             .frame(width: 42, height: 42)
-                                        Text(SMSMessage.flagFor(plmn: conv.plmn, number: conv.recipient))
+                                        Text(metadataStore.metadata(matchingPhoneNumber: conv.recipient)?.flag.isEmpty == false
+                                             ? metadataStore.metadata(matchingPhoneNumber: conv.recipient)!.flag
+                                             : SMSMessage.flagFor(plmn: conv.plmn, number: conv.recipient))
                                             .font(.title3)
                                     }
                                     VStack(alignment: .leading, spacing: 4) {
@@ -81,14 +91,26 @@ struct MessagesView: View {
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        if !conv.recipientDisplay.isEmpty {
-                                            Text("收信号码：\(conv.recipientDisplay)")
-                                                .font(.caption2.weight(.medium))
-                                                .foregroundStyle(.blue)
-                                                .padding(.horizontal, 7)
-                                                .padding(.vertical, 2)
-                                                .background(Color.blue.opacity(0.10))
-                                                .clipShape(Capsule())
+                                        HStack(spacing: 6) {
+                                            if !lineBadge.isEmpty {
+                                                Text(lineBadge)
+                                                    .font(.caption2.weight(.medium))
+                                                    .foregroundStyle(.blue)
+                                                    .padding(.horizontal, 7)
+                                                    .padding(.vertical, 2)
+                                                    .background(Color.blue.opacity(0.10))
+                                                    .clipShape(Capsule())
+                                            }
+                                            Spacer(minLength: 4)
+                                            Button {
+                                                quickReplyText = ""
+                                                quickReplyConv = conv
+                                            } label: {
+                                                Label("快捷回复", systemImage: "arrowshape.turn.up.left")
+                                                    .font(.caption2.weight(.medium))
+                                            }
+                                            .buttonStyle(.borderless)
+                                            .disabled(!isVoWiFiReady)
                                         }
                                         Text(conv.latest.body)
                                             .font(.subheadline)
@@ -98,12 +120,22 @@ struct MessagesView: View {
                                 }
                                 .padding(.vertical, 4)
                             }
-                            .swipeActions {
+                            .swipeActions(edge: .trailing) {
                                 Button(role: .destructive) {
                                     smsStore.deleteConversation(id: conv.id)
                                 } label: {
                                     Label("删除", systemImage: "trash")
                                 }
+                            }
+                            .swipeActions(edge: .leading) {
+                                Button {
+                                    quickReplyText = ""
+                                    quickReplyConv = conv
+                                } label: {
+                                    Label("回复", systemImage: "arrowshape.turn.up.left")
+                                }
+                                .tint(.blue)
+                                .disabled(!isVoWiFiReady)
                             }
                         }
                     }
@@ -129,6 +161,44 @@ struct MessagesView: View {
                         Image(systemName: "square.and.pencil")
                     }
                 }
+            }
+            .sheet(item: $quickReplyConv) { conv in
+                let lineBadge = metadataStore.lineBadge(
+                    forPhoneNumber: conv.recipient,
+                    plmn: conv.plmn,
+                    fallbackDisplay: conv.recipientDisplay
+                )
+                NavigationStack {
+                    Form {
+                        Section("快捷回复") {
+                            LabeledContent("收件人", value: conv.peer)
+                            if !lineBadge.isEmpty {
+                                LabeledContent("使用线路", value: lineBadge)
+                            }
+                            TextEditor(text: $quickReplyText)
+                                .frame(minHeight: 110)
+                        }
+                    }
+                    .navigationTitle("快捷回复")
+                    .navigationBarTitleDisplayMode(.inline)
+                    .toolbar {
+                        ToolbarItem(placement: .cancellationAction) {
+                            Button("取消") { quickReplyConv = nil }
+                        }
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("发送") {
+                                let to = conv.peer
+                                let text = quickReplyText
+                                quickReplyConv = nil
+                                Task {
+                                    await voWiFiManager.sendSMS(to: to, text: text)
+                                }
+                            }
+                            .disabled(quickReplyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isVoWiFiReady)
+                        }
+                    }
+                }
+                .presentationDetents([.medium])
             }
             .sheet(isPresented: $showingCompose) {
                 NavigationStack {

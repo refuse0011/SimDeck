@@ -5,8 +5,7 @@ struct VoWiFiView: View {
     @ObservedObject var voWiFiManager: VoWiFiManager
 
     var body: some View {
-        NavigationStack {
-            List {
+        List {
                 Section("当前卡身份 (USIM)") {
                     if let identity = usbReader.usimIdentity {
                         LabeledContent("PLMN", value: identity.plmn)
@@ -124,12 +123,12 @@ struct VoWiFiView: View {
                         .foregroundStyle(.green)
                     Label("阶段 4：ESP 内 SIP REGISTER 与 SMS over IP 收发", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                    Label("阶段 5：Wi-Fi Calling 语音通话 (SIP INVITE + RTP)", systemImage: "phone.fill")
-                        .foregroundStyle(Color.accentColor)
+                    Label("阶段 5：Wi-Fi Calling 语音通话 (SIP INVITE + AMR-WB/NB RTP)", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
                 }
             }
-            .navigationTitle("VoWiFi")
-        }
+            .navigationTitle("VoWiFi 诊断")
+            .navigationBarTitleDisplayMode(.inline)
     }
 
     private func maskNAI(_ nai: String) -> String {

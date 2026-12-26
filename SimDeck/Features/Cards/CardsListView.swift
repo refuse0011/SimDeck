@@ -8,6 +8,8 @@ struct CardsListView: View {
 
     @State private var searchText = ""
     @State private var showingAddCard = false
+    @State private var editingMetaCard: SimCardRecord?
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
 
     private var filteredCards: [SimCardRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -33,7 +35,16 @@ struct CardsListView: View {
                     List {
                         ForEach(filteredCards) { card in
                             NavigationLink(destination: CardDetailView(card: card)) {
-                                SimCardRow(card: card)
+                                SimCardRow(card: card, metadataStore: metadataStore)
+                            }
+                            .contextMenu {
+                                if !card.iccid.isEmpty {
+                                    Button {
+                                        editingMetaCard = card
+                                    } label: {
+                                        Label("编辑备注与元数据", systemImage: "note.text")
+                                    }
+                                }
                             }
                         }
                         .onDelete(perform: deleteCards)
@@ -54,6 +65,15 @@ struct CardsListView: View {
             .sheet(isPresented: $showingAddCard) {
                 AddSimCardSheet()
             }
+            .sheet(item: $editingMetaCard) { card in
+                ProfileMetadataEditorSheet(
+                    iccid: card.iccid,
+                    fallbackTitle: card.nickname,
+                    fallbackCarrier: card.carrier,
+                    fallbackFlag: "",
+                    store: metadataStore
+                )
+            }
         }
     }
 
@@ -68,17 +88,50 @@ struct CardsListView: View {
 
 private struct SimCardRow: View {
     let card: SimCardRecord
+    @ObservedObject var metadataStore: ProfileMetadataStore
+
+    private var meta: ProfileMetadata? {
+        metadataStore.metadata(for: card.iccid)
+    }
+
+    private var displayTitle: String {
+        if let nick = meta?.nickname.trimmingCharacters(in: .whitespacesAndNewlines), !nick.isEmpty {
+            return nick
+        }
+        return card.nickname
+    }
+
+    private var displayCarrier: String {
+        if let c = meta?.carrier.trimmingCharacters(in: .whitespacesAndNewlines), !c.isEmpty {
+            return c
+        }
+        return card.carrier.isEmpty ? "未知运营商" : card.carrier
+    }
+
+    private var displayPhone: String {
+        if let p = meta?.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines), !p.isEmpty {
+            return p
+        }
+        return card.phoneNumber
+    }
 
     var body: some View {
         HStack(spacing: 12) {
-            SimDeckIconBadge(
-                systemImage: "simcard.fill",
-                colors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green]),
-                size: 40
-            )
+            if let flag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines), !flag.isEmpty {
+                Circle()
+                    .fill(Color.accentColor.opacity(0.10))
+                    .frame(width: 40, height: 40)
+                    .overlay(Text(flag).font(.title3))
+            } else {
+                SimDeckIconBadge(
+                    systemImage: "simcard.fill",
+                    colors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green]),
+                    size: 40
+                )
+            }
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
-                    Text(card.nickname)
+                    Text(displayTitle)
                         .font(.headline)
                         .lineLimit(1)
                     Spacer()
@@ -91,15 +144,21 @@ private struct SimCardRow: View {
                         .clipShape(Capsule())
                 }
                 HStack(spacing: 6) {
-                    Text(card.carrier.isEmpty ? "未知运营商" : card.carrier)
+                    Text(displayCarrier)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    if !card.phoneNumber.isEmpty {
-                        Text("· \(card.phoneNumber)")
+                    if !displayPhone.isEmpty {
+                        Text("· \(displayPhone)")
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                }
+                if let note = meta?.planNote.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                    Text(note)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
                 HStack {
                     Text(card.iccid.isEmpty ? "未填写 ICCID" : card.iccid)

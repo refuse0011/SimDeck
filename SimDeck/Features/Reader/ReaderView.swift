@@ -16,7 +16,10 @@ struct ReaderView: View {
     @State private var showDebugLog = false
     @State private var showVoWiFiLog = false
     @State private var showVoWiFiConfig = false
+    @State private var showVoWiFiDiagnostics = false
     @State private var showNotifications = false
+    @State private var editingMetadataProfile: EUICCProfile?
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
 
     @Environment(\.horizontalSizeClass) private var sizeClass
 
@@ -127,6 +130,18 @@ struct ReaderView: View {
             }
             .sheet(isPresented: $showNotifications) {
                 NotificationsSheet(usbReader: usbReader)
+            }
+            .sheet(item: $editingMetadataProfile) { profile in
+                ProfileMetadataEditorSheet(
+                    iccid: profile.iccid,
+                    fallbackTitle: profile.displayTitle,
+                    fallbackCarrier: profile.displaySubtitle,
+                    fallbackFlag: profile.flagEmoji,
+                    store: metadataStore
+                )
+            }
+            .navigationDestination(isPresented: $showVoWiFiDiagnostics) {
+                VoWiFiView(usbReader: usbReader, voWiFiManager: voWiFiManager)
             }
             .alert("修改 Profile 昵称", isPresented: Binding(
                 get: { renamingProfile != nil },
@@ -363,6 +378,11 @@ struct ReaderView: View {
                     } label: {
                         Label("连接日志", systemImage: "doc.text")
                     }
+                    Button {
+                        showVoWiFiDiagnostics = true
+                    } label: {
+                        Label("VoWiFi 诊断详情", systemImage: "phone.badge.waveform")
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.title3)
@@ -529,6 +549,7 @@ struct ReaderView: View {
                     ForEach(usbReader.profiles) { profile in
                         ProfileTileView(
                             profile: profile,
+                            metadataStore: metadataStore,
                             isBusy: usbReader.isBusy,
                             onToggle: { newState in
                                 Task { await usbReader.setProfileEnabled(profile, enabled: newState) }
@@ -542,10 +563,16 @@ struct ReaderView: View {
                             }
 
                             Button {
+                                editingMetadataProfile = profile
+                            } label: {
+                                Label("编辑备注与元数据", systemImage: "note.text")
+                            }
+
+                            Button {
                                 renameText = profile.nickname.isEmpty ? profile.profileName : profile.nickname
                                 renamingProfile = profile
                             } label: {
-                                Label("修改昵称", systemImage: "pencil")
+                                Label("修改卡内昵称", systemImage: "pencil")
                             }
 
                             Divider()
@@ -711,22 +738,24 @@ struct ReaderView: View {
 
 private struct ProfileTileView: View {
     let profile: EUICCProfile
+    @ObservedObject var metadataStore: ProfileMetadataStore
     let isBusy: Bool
     let onToggle: (Bool) -> Void
 
     var body: some View {
+        let subtitle = metadataStore.displaySubtitle(for: profile)
         HStack(spacing: 12) {
             ZStack {
                 Circle()
                     .fill(profile.isEnabled ? Color.green.opacity(0.10) : Color(.tertiarySystemFill))
                     .frame(width: 44, height: 44)
-                Text(profile.flagEmoji)
+                Text(metadataStore.displayFlag(for: profile))
                     .font(.system(size: 25))
             }
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(profile.displayTitle)
+                    Text(metadataStore.displayTitle(for: profile))
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     if profile.isEnabled {
@@ -739,8 +768,8 @@ private struct ProfileTileView: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                if !profile.displaySubtitle.isEmpty {
-                    Text(profile.displaySubtitle)
+                if !subtitle.isEmpty {
+                    Text(subtitle)
                         .font(.caption2)
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PhoneView: View {
     @ObservedObject var voWiFiManager: VoWiFiManager
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     @State private var dialedNumber: String = ""
@@ -77,7 +78,11 @@ struct PhoneView: View {
                 size: 42
             )
             VStack(alignment: .leading, spacing: 2) {
-                Text(voWiFiManager.currentPhoneNumber.isEmpty ? "Wi-Fi Calling 语音" : voWiFiManager.currentPhoneNumber)
+                let activeBadge = metadataStore.lineBadge(
+                    forPhoneNumber: voWiFiManager.currentPhoneNumber,
+                    fallbackDisplay: voWiFiManager.currentPhoneNumber
+                )
+                Text(activeBadge.isEmpty ? "Wi-Fi Calling 语音" : activeBadge)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
                 Text(voWiFiManager.isEnabled ? "AMR-WB / AMR / G.711 已就绪" : "请先在「读卡器」开启 Wi-Fi 通话")
@@ -501,7 +506,8 @@ struct PhoneView: View {
         let durText = rec.durationSeconds > 0
             ? String(format: "%d:%02d", rec.durationSeconds / 60, rec.durationSeconds % 60)
             : (rec.direction == .missed ? "未接" : "未接通")
-        return rec.localLine.isEmpty ? durText : "\(durText) · \(rec.localLine)"
+        let badge = metadataStore.lineBadge(forPhoneNumber: rec.localLine, fallbackDisplay: rec.localLine)
+        return badge.isEmpty ? durText : "\(durText) · \(badge)"
     }
 
     private func shortTime(_ date: Date) -> String {
