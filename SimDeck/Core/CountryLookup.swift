@@ -95,6 +95,71 @@ enum CountryLookup {
         return ""
     }
 
+    /// Returns the ITU-T E.164 calling code (digits only, e.g. "63" for "PH", "44" for "GB").
+    static func callingCode(forISO iso: String) -> String? {
+        let upper = iso.uppercased()
+        guard upper.count == 2 else { return nil }
+        return isoToE164[upper]
+    }
+
+    /// Resolves an ISO 3166-1 alpha-2 code from user input: ISO code ("PH", "UK"),
+    /// Chinese name ("菲律宾", "英国", "中国香港"), English name ("Philippines"), or common aliases.
+    static func iso(forCountryInput raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lower = trimmed.lowercased()
+        let upper = trimmed.uppercased()
+
+        if upper == "UK" { return "GB" }
+        if upper.count == 2, isoToE164[upper] != nil {
+            return upper
+        }
+        if let alias = countryAliases[lower] {
+            return alias
+        }
+        if let matched = countryNameIndex[lower] {
+            return matched
+        }
+        // Fallback: allow partial/stripped matches for inputs like "菲律宾 PH" or "中国-香港"
+        let cleaned = lower
+            .replacingOccurrences(of: " ", with: "")
+            .replacingOccurrences(of: "-", with: "")
+        if let matched = countryNameIndex[cleaned] {
+            return matched
+        }
+        return nil
+    }
+
+    /// Whether a matched Chinese country name could still be a prefix of a longer name (e.g. "中国" -> "中国香港").
+    static func isPrefixOfLongerCountryName(_ raw: String) -> Bool {
+        let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleaned.isEmpty else { return false }
+        return cleaned == "中国" || cleaned == "china"
+    }
+
+    /// Applies an E.164 calling code to an existing phone number string, preserving subscriber digits
+    /// and separating the country code with two spaces (e.g. "+63  " or "+63  9171234567").
+    static func applyCallingCode(_ code: String, toPhoneNumber current: String) -> String {
+        let trimmed = current.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || trimmed == "+" {
+            return "+\(code)  "
+        }
+        if trimmed.hasPrefix("+") {
+            let digits = trimmed.dropFirst().filter(\.isNumber)
+            // Find existing calling code prefix (longest match 3 -> 2 -> 1)
+            for len in stride(from: min(3, digits.count), through: 1, by: -1) {
+                let prefix = String(digits.prefix(len))
+                if e164ToISO[prefix] != nil {
+                    let rest = String(digits.dropFirst(len))
+                    return rest.isEmpty ? "+\(code)  " : "+\(code)  \(rest)"
+                }
+            }
+            return digits.isEmpty ? "+\(code)  " : "+\(code)  \(digits)"
+        }
+        let localDigits = trimmed.filter(\.isNumber)
+        return localDigits.isEmpty ? "+\(code)  " : "+\(code)  \(localDigits)"
+    }
+
     /// Formats an international phone number with two spaces after the matched ITU-T E.164 country code (e.g. "+44  7343139262").
     static func formatPhoneWithTwoSpaces(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -107,6 +172,10 @@ enum CountryLookup {
             if e164ToISO[prefix] != nil {
                 let rest = String(digits.dropFirst(len))
                 if rest.isEmpty {
+                    // Keep auto-inserted two trailing spaces so users can immediately type subscriber digits.
+                    if raw == "+\(prefix)  " {
+                        return raw
+                    }
                     return "+\(prefix)"
                 }
                 return "+\(prefix)  \(rest)"
@@ -114,6 +183,75 @@ enum CountryLookup {
         }
         return "+\(digits)"
     }
+
+    private static let isoToE164: [String: String] = {
+        var map: [String: String] = [:]
+        // Deterministic ordering so primary calling code wins if duplicates exist
+        let sorted = e164ToISO.sorted {
+            if $0.key.count != $1.key.count { return $0.key.count < $1.key.count }
+            return $0.key < $1.key
+        }
+        for (code, iso) in sorted {
+            if map[iso] == nil {
+                map[iso] = code
+            }
+        }
+        // Common shared-code overrides
+        map["CA"] = "1"
+        map["KZ"] = "7"
+        map["SG"] = "65"
+        map["HK"] = "852"
+        map["MO"] = "853"
+        map["TW"] = "886"
+        return map
+    }()
+
+    private static let countryAliases: [String: String] = [
+        "uk": "GB", "england": "GB", "britain": "GB", "great britain": "GB",
+        "大不列颠": "GB", "英格兰": "GB",
+        "usa": "US", "america": "US", "美利坚": "US", "美": "US",
+        "香港": "HK", "hk": "HK", "hongkong": "HK", "中国香港": "HK", "香港特别行政区": "HK",
+        "澳门": "MO", "mo": "MO", "macau": "MO", "macao": "MO", "中国澳门": "MO", "澳门特别行政区": "MO",
+        "台湾": "TW", "tw": "TW", "taiwan": "TW", "中国台湾": "TW",
+        "中国大陆": "CN", "大陆": "CN", "内地": "CN", "中华人民共和国": "CN",
+        "菲": "PH", "philippines": "PH", "ph": "PH",
+        "德国": "DE", "deutschland": "DE",
+        "格鲁吉亚": "GE", "乔治亚": "GE",
+        "澳洲": "AU", "澳大利亚": "AU",
+        "大马": "MY", "马来西亚": "MY",
+        "南韩": "KR", "韩国": "KR", "korea": "KR", "south korea": "KR",
+        "阿联酋": "AE", "迪拜": "AE", "uae": "AE",
+        "俄罗斯": "RU", "俄国": "RU", "russia": "RU",
+        "越南": "VN", "vietnam": "VN",
+        "荷兰": "NL", "holland": "NL",
+        "新西兰": "NZ", "纽西兰": "NZ",
+        "土耳其": "TR", "turkiye": "TR", "türkiye": "TR",
+        "泰国": "TH", "暹罗": "TH"
+    ]
+
+    private static let countryNameIndex: [String: String] = {
+        var index: [String: String] = [:]
+        let locales = [
+            Locale(identifier: "zh_Hans"),
+            Locale(identifier: "zh_Hant"),
+            Locale(identifier: "en_US")
+        ]
+        for (iso, _) in isoToE164 {
+            for loc in locales {
+                if let localized = loc.localizedString(forRegionCode: iso) {
+                    let key = localized.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !key.isEmpty, index[key] == nil {
+                        index[key] = iso
+                    }
+                    let compact = key.replacingOccurrences(of: " ", with: "")
+                    if !compact.isEmpty, index[compact] == nil {
+                        index[compact] = iso
+                    }
+                }
+            }
+        }
+        return index
+    }()
 
     // Complete ITU-T E.164 calling codes -> ISO 3166-1 alpha-2
     private static let e164ToISO: [String: String] = [

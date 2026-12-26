@@ -689,6 +689,8 @@ private struct AddSimCardSheet: View {
     @State private var expiryDate = Calendar.current.date(byAdding: .day, value: 90, to: Date()) ?? Date()
     @State private var reminderLeadText = "7"
     @State private var enableReminder = true
+    @State private var countryResolveTask: Task<Void, Never>?
+    @State private var matchedCountryHint: String?
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
 
     private var renewalCycleDays: Int {
@@ -732,13 +734,28 @@ private struct AddSimCardSheet: View {
                             Text(item.displayName).tag(item)
                         }
                     }
-                    LabeledContent("国家/地区") {
-                        TextField("如 UK / DE / PH", text: $countryCode)
-                            .multilineTextAlignment(.trailing)
-                            .textInputAutocapitalization(.characters)
+                    VStack(alignment: .leading, spacing: 4) {
+                        LabeledContent("国家/地区") {
+                            TextField("如 菲律宾 / 英国 / PH", text: $countryCode)
+                                .multilineTextAlignment(.trailing)
+                                .textInputAutocapitalization(.characters)
+                                .onSubmit {
+                                    applyCountryLookup(for: countryCode, immediate: true)
+                                }
+                                .onChange(of: countryCode) { oldVal, newVal in
+                                    guard oldVal != newVal else { return }
+                                    applyCountryLookup(for: newVal, immediate: false)
+                                }
+                        }
+                        if let hint = matchedCountryHint {
+                            Text(hint)
+                                .font(.caption2)
+                                .foregroundStyle(Color.accentColor)
+                                .frame(maxWidth: .infinity, alignment: .trailing)
+                        }
                     }
                     LabeledContent("手机号码") {
-                        TextField("+44  7xxxxxxxxx", text: $phoneNumber)
+                        TextField("+63  9xxxxxxxxx", text: $phoneNumber)
                             .multilineTextAlignment(.trailing)
                             .keyboardType(.phonePad)
                             .onChange(of: phoneNumber) { _, newVal in
@@ -825,6 +842,46 @@ private struct AddSimCardSheet: View {
                         .disabled(nickname.trimmingCharacters(in: .whitespaces).isEmpty)
                 }
             }
+        }
+    }
+
+    private func applyCountryLookup(for raw: String, immediate: Bool) {
+        countryResolveTask?.cancel()
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            matchedCountryHint = nil
+            return
+        }
+        guard let iso = CountryLookup.iso(forCountryInput: trimmed) else {
+            matchedCountryHint = nil
+            return
+        }
+        if !immediate && CountryLookup.isPrefixOfLongerCountryName(trimmed) {
+            let name = CountryLookup.name(forISO: iso)
+            let code = CountryLookup.callingCode(forISO: iso).map { "+\($0)" } ?? ""
+            matchedCountryHint = "\(CountryLookup.flag(forISO: iso)) \(name) · \(iso) \(code)"
+            countryResolveTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 550_000_000)
+                guard !Task.isCancelled else { return }
+                commitCountryMatch(iso: iso)
+            }
+            return
+        }
+        commitCountryMatch(iso: iso)
+    }
+
+    private func commitCountryMatch(iso: String) {
+        if countryCode != iso {
+            countryCode = iso
+        }
+        if let dial = CountryLookup.callingCode(forISO: iso) {
+            let updated = CountryLookup.applyCallingCode(dial, toPhoneNumber: phoneNumber)
+            if updated != phoneNumber {
+                phoneNumber = updated
+            }
+            matchedCountryHint = "\(CountryLookup.flag(forISO: iso)) \(CountryLookup.name(forISO: iso)) · \(iso) · +\(dial)"
+        } else {
+            matchedCountryHint = "\(CountryLookup.flag(forISO: iso)) \(CountryLookup.name(forISO: iso)) · \(iso)"
         }
     }
 
