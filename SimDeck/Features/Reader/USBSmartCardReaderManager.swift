@@ -60,8 +60,16 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var downloadLogs: [String] = []
     @Published private(set) var downloadError: String?
     @Published private(set) var downloadSuccess = false
+    @Published private(set) var notifications: [EUICCNotificationRecord] = []
+    @Published private(set) var isRefreshingNotifications = false
+    @Published private(set) var activeNotificationID: String?
 
     private let es9Client = ES9Client()
+    private let notificationsStorageKey = "simdeck.euicc.notifications.v1"
+
+    init() {
+        loadNotificationsFromStorage()
+    }
 
     private static let isdrAID = Data([
         0xA0, 0x00, 0x00, 0x05, 0x59, 0x10, 0x10, 0xFF,
@@ -952,5 +960,179 @@ final class USBSmartCardReaderManager: ObservableObject {
         guard !num.isEmpty else { return "" }
         let isIntl = ((toa >> 4) & 0x07) == 0x01
         return isIntl ? "+\(num)" : num
+    }
+
+    // MARK: - SGP.22 ES10b Notifications (BF28 / BF2B / BF30)
+
+    private func loadNotificationsFromStorage() {
+        guard let data = UserDefaults.standard.data(forKey: notificationsStorageKey),
+              let decoded = try? JSONDecoder().decode([EUICCNotificationRecord].self, from: data) else {
+            return
+        }
+        notifications = decoded.sorted { $0.seqNumber > $1.seqNumber }
+    }
+
+    private func saveNotificationsToStorage() {
+        guard let encoded = try? JSONEncoder().encode(notifications) else { return }
+        UserDefaults.standard.set(encoded, forKey: notificationsStorageKey)
+    }
+
+    private static func encodeUnsignedInt(_ value: UInt64) -> Data {
+        if value == 0 { return Data([0x00]) }
+        var v = value
+        var bytes: [UInt8] = []
+        while v > 0 {
+            bytes.append(UInt8(v & 0xFF))
+            v >>= 8
+        }
+        return Data(bytes.reversed())
+    }
+
+    func refreshNotifications() async {
+        guard let slotName = connectedSlotName, !euiccInfo.eid.isEmpty else { return }
+        isRefreshingNotifications = true
+        lastError = nil
+        defer { isRefreshingNotifications = false }
+
+        do {
+            let eid = euiccInfo.eid
+            let fetched: [EUICCNotificationRecord] = try await withCardSession(slotName: slotName, selectISDR: true) { card in
+                let req = BERTLV.encode(tag: 0xBF28, value: Data())
+                let resp = try await Self.sendES10(card: card, payload: req)
+                let rootNodes = BERTLV.parse(resp)
+                let listNode = rootNodes.first(where: { $0.tag == 0xBF28 })
+                let metaContainer = listNode?.children.first(where: { $0.tag == 0xA0 }) ?? listNode
+                var items: [EUICCNotificationRecord] = []
+                for child in metaContainer?.children ?? [] where child.tag == 0xBF2F {
+                    var seq: UInt64?
+                    var op: EUICCNotificationOperation = .other
+                    var addr = ""
+                    var iccid = ""
+                    for field in child.children {
+                        switch field.tag {
+                        case 0x80: seq = BERTLV.parseUnsignedInt(field.value)
+                        case 0x81: op = EUICCNotificationOperation.from(bitString: field.value)
+                        case 0x0C: addr = String(data: field.value, encoding: .utf8) ?? ""
+                        case 0x5A: iccid = EUICCHelper.decodeICCID(field.value)
+                        default: break
+                        }
+                    }
+                    if let seq {
+                        items.append(EUICCNotificationRecord(
+                            eid: eid,
+                            seqNumber: seq,
+                            operation: op,
+                            address: addr,
+                            iccid: iccid,
+                            status: .pending,
+                            lastError: nil,
+                            timestamp: Date(),
+                            isOnCard: true
+                        ))
+                    }
+                }
+                return items
+            }
+
+            // Merge card notifications with local history (preserve sent/timestamp status)
+            var merged = notifications
+            let onCardIDs = Set(fetched.map(\.id))
+            for idx in merged.indices where merged[idx].eid == eid && !onCardIDs.contains(merged[idx].id) {
+                merged[idx].isOnCard = false
+            }
+            for item in fetched {
+                if let idx = merged.firstIndex(where: { $0.id == item.id }) {
+                    merged[idx].isOnCard = true
+                    merged[idx].operation = item.operation
+                    if !item.address.isEmpty { merged[idx].address = item.address }
+                    if !item.iccid.isEmpty { merged[idx].iccid = item.iccid }
+                } else {
+                    merged.append(item)
+                }
+            }
+            notifications = merged.sorted {
+                if $0.timestamp != $1.timestamp { return $0.seqNumber > $1.seqNumber }
+                return $0.seqNumber > $1.seqNumber
+            }
+            saveNotificationsToStorage()
+            debugLogs.append("通知记录刷新完成：卡内 \(fetched.count) 条，本地共 \(notifications.count) 条")
+        } catch {
+            lastError = "读取通知记录失败：\(error.localizedDescription)"
+            debugLogs.append("❌ 读取通知记录失败：\(error.localizedDescription)")
+        }
+    }
+
+    func sendNotification(_ record: EUICCNotificationRecord) async {
+        guard let slotName = connectedSlotName else {
+            lastError = "未连接读卡器"
+            return
+        }
+        guard !record.address.isEmpty else {
+            lastError = "通知缺少 SM-DP+ 地址"
+            return
+        }
+        activeNotificationID = record.id
+        defer { activeNotificationID = nil }
+
+        do {
+            let pendingTLV: Data = try await withCardSession(slotName: slotName, selectISDR: true) { card in
+                let search = BERTLV.encode(tag: 0xA0, children: [
+                    BERTLV.encode(tag: 0x80, value: Self.encodeUnsignedInt(record.seqNumber))
+                ])
+                let req = BERTLV.encode(tag: 0xBF2B, children: [search])
+                let resp = try await Self.sendES10(card: card, payload: req)
+                let nodes = BERTLV.parse(resp)
+                guard let root = nodes.first(where: { $0.tag == 0xBF2B }) else {
+                    throw EUICCError.es10Error("BF2B 响应格式异常")
+                }
+                if let errNode = root.children.first(where: { $0.tag == 0x81 }) {
+                    let code = errNode.value.first ?? 0
+                    throw EUICCError.es10Error("卡内取不出完整内容 (错误码 \(code))")
+                }
+                guard let listNode = root.children.first(where: { $0.tag == 0xA0 }),
+                      let notifNode = listNode.children.first else {
+                    throw EUICCError.es10Error("卡内未找到通知 #\(record.seqNumber)")
+                }
+                return BERTLV.encode(tag: notifNode.tag, value: notifNode.value)
+            }
+
+            try await es9Client.handleNotification(smdpHost: record.address, pendingNotification: pendingTLV)
+            if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
+                notifications[idx].status = .sent
+                notifications[idx].lastError = nil
+                saveNotificationsToStorage()
+            }
+            debugLogs.append("✅ 通知 #\(record.seqNumber) (\(record.operation.rawValue)) 已发给 \(record.address)")
+        } catch {
+            if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
+                let msg = error.localizedDescription
+                notifications[idx].status = msg.contains("取不出") ? .unretrievable : .failed
+                notifications[idx].lastError = msg
+                saveNotificationsToStorage()
+            }
+            lastError = "发送通知 #\(record.seqNumber) 失败：\(error.localizedDescription)"
+            debugLogs.append("❌ 发送通知 #\(record.seqNumber) 失败：\(error.localizedDescription)")
+        }
+    }
+
+    func removeNotification(_ record: EUICCNotificationRecord) async {
+        activeNotificationID = record.id
+        defer { activeNotificationID = nil }
+
+        if record.isOnCard, let slotName = connectedSlotName {
+            do {
+                _ = try await withCardSession(slotName: slotName, selectISDR: true) { card in
+                    let req = BERTLV.encode(tag: 0xBF30, children: [
+                        BERTLV.encode(tag: 0x80, value: Self.encodeUnsignedInt(record.seqNumber))
+                    ])
+                    return try await Self.sendES10(card: card, payload: req)
+                }
+                debugLogs.append("已从卡内删除通知 #\(record.seqNumber)")
+            } catch {
+                debugLogs.append("⚠️ 从卡内删除通知 #\(record.seqNumber) 失败（仍清理本地记录）：\(error.localizedDescription)")
+            }
+        }
+        notifications.removeAll { $0.id == record.id }
+        saveNotificationsToStorage()
     }
 }

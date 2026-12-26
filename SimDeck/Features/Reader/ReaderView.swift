@@ -16,6 +16,7 @@ struct ReaderView: View {
     @State private var showDebugLog = false
     @State private var showVoWiFiLog = false
     @State private var showVoWiFiConfig = false
+    @State private var showNotifications = false
 
     private let gridColumns = [
         GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 14)
@@ -65,6 +66,13 @@ struct ReaderView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
+                        showNotifications = true
+                    } label: {
+                        Image(systemName: "bell")
+                    }
+                    .disabled(usbReader.connectedSlotName == nil && usbReader.notifications.isEmpty)
+
+                    Button {
                         usbReader.refresh()
                     } label: {
                         if usbReader.isBusy {
@@ -98,6 +106,9 @@ struct ReaderView: View {
             }
             .sheet(isPresented: $showVoWiFiConfig) {
                 VoWiFiConfigSheet(voWiFiManager: voWiFiManager, identity: usbReader.usimIdentity)
+            }
+            .sheet(isPresented: $showNotifications) {
+                NotificationsSheet(usbReader: usbReader)
             }
             .alert("修改 Profile 昵称", isPresented: Binding(
                 get: { renamingProfile != nil },

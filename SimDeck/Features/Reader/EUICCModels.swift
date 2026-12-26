@@ -133,3 +133,46 @@ enum EUICCHelper {
         data.map { String(format: "%02X", $0) }.joined()
     }
 }
+
+enum EUICCNotificationOperation: String, Codable {
+    case install = "安装"
+    case enable = "启用"
+    case disable = "停用"
+    case delete = "删除"
+    case other = "通知"
+
+    static func from(bitString: Data) -> EUICCNotificationOperation {
+        // SGP.22 BIT STRING: first byte is unused bits count, second byte holds operation flags
+        guard bitString.count >= 2 else { return .other }
+        let flags = bitString[1]
+        if (flags & 0x80) != 0 { return .install }
+        if (flags & 0x40) != 0 { return .enable }
+        if (flags & 0x20) != 0 { return .disable }
+        if (flags & 0x10) != 0 { return .delete }
+        return .other
+    }
+}
+
+enum EUICCNotificationStatus: String, Codable {
+    case pending = "待发"
+    case sent = "已发"
+    case failed = "失败"
+    case unretrievable = "无法取出"
+}
+
+struct EUICCNotificationRecord: Identifiable, Codable, Equatable {
+    var id: String { "\(eid)|\(seqNumber)" }
+    let eid: String
+    let seqNumber: UInt64
+    var operation: EUICCNotificationOperation
+    var address: String
+    var iccid: String
+    var status: EUICCNotificationStatus
+    var lastError: String?
+    var timestamp: Date
+    var isOnCard: Bool
+
+    var flagEmoji: String {
+        EUICCHelper.flagEmoji(forICCID: iccid)
+    }
+}

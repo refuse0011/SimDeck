@@ -125,6 +125,39 @@ final class ES9Client {
         )
     }
 
+    func handleNotification(
+        smdpHost: String,
+        pendingNotification: Data
+    ) async throws {
+        let cleanHost = smdpHost
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "https://", with: "")
+            .replacingOccurrences(of: "http://", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+
+        let urlString = "https://\(cleanHost)/gsma/rsp2/es9plus/handleNotification"
+        guard let url = URL(string: urlString) else {
+            throw ES9Error.invalidURL(urlString)
+        }
+
+        let body: [String: Any] = [
+            "pendingNotification": pendingNotification.base64EncodedString()
+        ]
+        var request = URLRequest(url: url, timeoutInterval: 20)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        request.setValue("gsma-rsp-lpad", forHTTPHeaderField: "User-Agent")
+        request.setValue("gsma/rsp/v2.2.0", forHTTPHeaderField: "X-Admin-Protocol")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+
+        let (data, response) = try await session.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let text = String(data: data.prefix(256), encoding: .utf8) ?? ""
+            throw ES9Error.httpError(http.statusCode, text)
+        }
+    }
+
     func cancelSession(
         smdpHost: String,
         transactionId: String,
