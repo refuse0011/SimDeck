@@ -63,6 +63,11 @@ final class USBSmartCardReaderManager: ObservableObject {
     @Published private(set) var notifications: [EUICCNotificationRecord] = []
     @Published private(set) var isRefreshingNotifications = false
     @Published private(set) var activeNotificationID: String?
+    @Published var pendingNotificationPrompt: String?
+
+    var pendingNotificationCount: Int {
+        notifications.filter { $0.status == .pending }.count
+    }
 
     private let es9Client = ES9Client()
     private let notificationsStorageKey = "simdeck.euicc.notifications.v1"
@@ -301,6 +306,11 @@ final class USBSmartCardReaderManager: ObservableObject {
             self.debugLogs.append(contentsOf: opLogs)
             isBusy = false
             await readCard(slotName: slotName)
+            await refreshNotifications()
+            let pending = pendingNotificationCount
+            if pending > 0 {
+                pendingNotificationPrompt = "配置状态已切换，卡内有 \(pending) 条待发通知，建议发送给运营商同步状态"
+            }
         } catch {
             self.debugLogs.append(contentsOf: opLogs)
             isBusy = false
@@ -382,6 +392,11 @@ final class USBSmartCardReaderManager: ObservableObject {
             }
             isBusy = false
             await readCard(slotName: slotName)
+            await refreshNotifications()
+            let pending = pendingNotificationCount
+            if pending > 0 {
+                pendingNotificationPrompt = "删卡完成，卡内有 \(pending) 条待发通知，建议发送给运营商同步状态"
+            }
         } catch {
             isBusy = false
             lastError = error.localizedDescription
@@ -638,6 +653,11 @@ final class USBSmartCardReaderManager: ObservableObject {
             self.downloadSuccess = true
             self.isDownloading = false
             await readCard(slotName: slotName)
+            await refreshNotifications()
+            let pending = pendingNotificationCount
+            if pending > 0 {
+                pendingNotificationPrompt = "下载写入成功，卡内有 \(pending) 条待发通知，建议发送给运营商同步状态"
+            }
         } catch {
             appendLog("❌ \(error.localizedDescription)")
             self.downloadError = error.localizedDescription

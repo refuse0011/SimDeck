@@ -41,6 +41,10 @@ struct ReaderView: View {
                             slotPickerCard
                         }
 
+                        if let prompt = usbReader.pendingNotificationPrompt {
+                            notificationPromptBanner(prompt)
+                        }
+
                         if let err = usbReader.lastError {
                             errorBanner(err)
                         }
@@ -71,9 +75,18 @@ struct ReaderView: View {
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
+                        usbReader.pendingNotificationPrompt = nil
                         showNotifications = true
                     } label: {
-                        Image(systemName: "bell")
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "bell")
+                            if usbReader.pendingNotificationCount > 0 {
+                                Circle()
+                                    .fill(Color.red)
+                                    .frame(width: 8, height: 8)
+                                    .offset(x: 3, y: -2)
+                            }
+                        }
                     }
                     .disabled(usbReader.connectedSlotName == nil && usbReader.notifications.isEmpty)
 
@@ -101,7 +114,7 @@ struct ReaderView: View {
                 voWiFiManager.loadCachedRealEPDGIP(for: usbReader.usimIdentity)
             }
             .onChange(of: usbReader.usimIdentity) { _, newIdentity in
-                voWiFiManager.loadCachedRealEPDGIP(for: newIdentity)
+                voWiFiManager.handleIdentityChanged(newIdentity)
                 if let newIdentity {
                     Task { await voWiFiManager.refreshRealEPDGIP(for: newIdentity) }
                 }
@@ -399,6 +412,24 @@ struct ReaderView: View {
             .animation(.easeInOut(duration: 0.2), value: voWiFiManager.activeStage)
             .animation(.easeInOut(duration: 0.2), value: voWiFiManager.failedStage)
 
+            if voWiFiManager.needsReconnectAfterSwitch && !voWiFiManager.isEnabled && !voWiFiManager.isRunning, usbReader.usimIdentity != nil {
+                Button {
+                    voWiFiManager.toggle(
+                        enabled: true,
+                        identity: usbReader.usimIdentity,
+                        usimAuth: { rand, autn in
+                            try await usbReader.performUSIMAuthenticate(rand: rand, autn: autn)
+                        }
+                    )
+                } label: {
+                    Label("检测到切卡，点此一键重连 VoWiFi", systemImage: "arrow.triangle.2.circlepath")
+                        .font(.caption.weight(.medium))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
             if voWiFiManager.statusSummary != "未启动" {
                 Text(voWiFiManager.statusSummary)
                     .font(.caption2)
@@ -437,6 +468,34 @@ struct ReaderView: View {
     }
 
     // MARK: - Profile Grid
+
+    private func notificationPromptBanner(_ message: String) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: "bell.badge.fill")
+                .foregroundStyle(.orange)
+            Text(message)
+                .font(.caption)
+                .foregroundStyle(.primary)
+            Spacer(minLength: 4)
+            Button("查看") {
+                usbReader.pendingNotificationPrompt = nil
+                showNotifications = true
+            }
+            .font(.caption.weight(.semibold))
+            Button {
+                usbReader.pendingNotificationPrompt = nil
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(Color.orange.opacity(0.12))
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
 
     private var profilesSection: some View {
         VStack(alignment: .leading, spacing: 10) {

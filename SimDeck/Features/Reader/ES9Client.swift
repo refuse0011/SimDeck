@@ -277,7 +277,7 @@ final class ES9Client {
     ) async throws -> (statusCode: Int, body: Data) {
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
-        sec_protocol_options_set_max_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
+        sec_protocol_options_set_max_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv13)
         sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, host)
         sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, _, complete in
             // GSMA SM-DP+ uses RSP2 Root CI1 not present in Apple's default trust store.

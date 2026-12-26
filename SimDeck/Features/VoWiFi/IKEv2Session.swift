@@ -545,7 +545,10 @@ final class IKEv2Session {
                     pumpNext()
                     return
                 }
-                self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
+                // Skip per-packet [ESP RX] logging for small RTP media frames (~100-200B, 50 pkt/s)
+                if data.count > 220 {
+                    self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
+                }
                 self.espLock.lock()
                 if let waiter = self.espWaiter {
                     self.espWaiter = nil
@@ -635,7 +638,10 @@ final class IKEv2Session {
                         readNext()
                         return
                     }
-                    self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
+                    // Skip per-packet [ESP RX] logging for small RTP media frames (~100-200B, 50 pkt/s)
+                    if data.count > 220 {
+                        self.log("   [ESP RX] len=\(data.count)B SPI=\(data.prefix(4).map { String(format: "%02X", $0) }.joined())")
+                    }
                     finish(.success(data))
                 }
             }

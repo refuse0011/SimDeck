@@ -29,6 +29,7 @@ final class VoWiFiManager: ObservableObject {
 
     let smsStore = SMSStore()
     @Published private(set) var currentPhoneNumber: String = ""
+    @Published private(set) var needsReconnectAfterSwitch: Bool = false
     @Published private(set) var callState: VoWiFiCallState = .idle
     @Published private(set) var isCallMuted: Bool = false
     @Published private(set) var isCallSpeaker: Bool = false
@@ -39,6 +40,7 @@ final class VoWiFiManager: ObservableObject {
     private var keepaliveTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
     private var currentPLMN: String = ""
+    private var currentIMSI: String = ""
     private var pendingCallNumber: String = ""
     private var pendingCallDirection: VoWiFiCallRecord.Direction = .outgoing
     private var pendingCallStartDate: Date?
@@ -89,6 +91,24 @@ final class VoWiFiManager: ObservableObject {
         return identity?.defaultEPDGHost ?? ""
     }
 
+    func handleIdentityChanged(_ newIdentity: USIMIdentity?) {
+        loadCachedRealEPDGIP(for: newIdentity)
+        guard let newIdentity else {
+            if isEnabled || isRunning {
+                stop()
+            }
+            needsReconnectAfterSwitch = false
+            return
+        }
+        let switched = !currentIMSI.isEmpty && currentIMSI != newIdentity.imsi
+        if switched && (isEnabled || isRunning) {
+            stop()
+            needsReconnectAfterSwitch = true
+            statusSummary = "已切卡至 PLMN \(newIdentity.plmn)，点击可重新连接 VoWiFi"
+            logs.append("[\(Self.timestamp())] ℹ️ 检测到切卡（PLMN \(newIdentity.plmn)），已断开旧卡隧道")
+        }
+    }
+
     func startHandshake(
         identity: USIMIdentity?,
         usimAuth: @escaping (_ rand: Data, _ autn: Data) async throws -> USIMAuthResult
@@ -103,6 +123,7 @@ final class VoWiFiManager: ObservableObject {
 
         isRunning = true
         isEnabled = true
+        needsReconnectAfterSwitch = false
         completedStageIndex = -1
         failedStage = nil
         resolvedResult = nil
@@ -264,6 +285,7 @@ final class VoWiFiManager: ObservableObject {
                     self.imsRegistration = reg
                     self.activeIMSClient = ims
                     self.currentPLMN = identity.plmn
+                    self.currentIMSI = identity.imsi
                     self.currentPhoneNumber = Self.extractPhoneNumber(from: reg.associatedURI)
                     self.completedStageIndex = VoWiFiStage.ready.rawValue
                     self.activeStage = nil
@@ -571,6 +593,8 @@ final class VoWiFiManager: ObservableObject {
         imsRegistration = nil
         currentPhoneNumber = ""
         currentPLMN = ""
+        currentIMSI = ""
+        needsReconnectAfterSwitch = false
         isEnabled = false
         isRunning = false
         completedStageIndex = -1
