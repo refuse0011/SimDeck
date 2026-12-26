@@ -546,6 +546,7 @@ final class USBSmartCardReaderManager: ObservableObject {
                 ]
             )
             let authServerResp = try await Self.sendES10(card: card, payload: authServerCmd, label: "AuthSrv", logs: &stepLogs)
+            for l in stepLogs.suffix(8) { appendLog("   \(l)") }
             if let errNode = BERTLV.parse(authServerResp).first(where: { $0.tag == 0xBF38 })?.first(tag: 0xA1) {
                 throw EUICCError.downloadFailed("AuthenticateServer 失败：\(Self.hexPreview(errNode.value))")
             }
@@ -814,12 +815,30 @@ final class USBSmartCardReaderManager: ObservableObject {
             let isLast = end >= payload.count
             let p1: UInt8 = isLast ? 0x91 : 0x11
 
-            // Use Case 4 (le: 0 -> Le=0x00) first so readers return the response bytes / 61XX
-            var resp = try await transmit(
-                card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: 0
-            )
-            // Fallback: some readers reject Le on STORE DATA (6700/6985/6F00) -> retry Case 3 (le: nil)
-            if resp.sw == 0x6700 || resp.sw == 0x6985 || resp.sw == 0x6E00 {
+            // Intermediate chunks (p1=0x11) must NOT carry Le (Case 3) per GSMA SGP.22;
+            // only the final chunk (p1=0x91) requests response data (Case 4 with Case 3 fallback).
+            var resp: RawAPDUResponse
+            if isLast {
+                do {
+                    resp = try await transmit(
+                        card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: 0
+                    )
+                    if resp.sw == 0x6700 || resp.sw == 0x6985 || resp.sw == 0x6E00 {
+                        resp = try await transmit(
+                            card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
+                        )
+                    }
+                } catch {
+                    let msg = error.localizedDescription
+                    if msg.contains("6700") || msg.contains("6985") || msg.contains("6E00") {
+                        resp = try await transmit(
+                            card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
+                        )
+                    } else {
+                        throw error
+                    }
+                }
+            } else {
                 resp = try await transmit(
                     card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
                 )
