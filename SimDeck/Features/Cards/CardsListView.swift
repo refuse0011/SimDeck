@@ -445,10 +445,13 @@ private struct PhysicalSimCardView: View {
                     Spacer()
 
                     Text(CountryCardTheme.englishName(forISO: resolvedISO))
-                        .font(.system(size: 11, weight: .bold))
-                        .tracking(1.3)
-                        .foregroundStyle(isLightTop ? Color.black.opacity(0.70) : Color.white.opacity(0.88))
-                        .shadow(color: isLightTop ? .clear : Color.black.opacity(0.35), radius: 2, y: 1)
+                        .font(.system(size: 10, weight: .bold))
+                        .tracking(1.2)
+                        .foregroundStyle(isLightTop ? Color.black.opacity(0.78) : Color.white.opacity(0.94))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(isLightTop ? Color.white.opacity(0.72) : Color.black.opacity(0.28))
+                        .clipShape(Capsule())
                         .lineLimit(1)
                 }
                 .padding(.horizontal, 16)

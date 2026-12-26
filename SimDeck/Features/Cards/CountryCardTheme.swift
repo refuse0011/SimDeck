@@ -129,19 +129,40 @@ enum CountryCardTheme {
     }
 
     static let selectablePresets: [Preset] = [
-        Preset(id: "AUTO", title: "自动匹配", subtitle: "按号码/国家自动切换卡面"),
-        Preset(id: "GB", title: "英国 Royal", subtitle: "深海蓝 · 绯红斜纹"),
-        Preset(id: "DE", title: "德国 Graphite", subtitle: "黑曜石 · 金红流光"),
-        Preset(id: "JP", title: "日本 Dawn", subtitle: "和纸白 · 绯日远山"),
-        Preset(id: "TH", title: "泰国 Siam", subtitle: "靛蓝 · 金殿绯带"),
-        Preset(id: "PH", title: "菲律宾 Pacific", subtitle: "湛蓝 · 绯红晨光"),
-        Preset(id: "US", title: "美国 Midnight", subtitle: "午夜蓝 · 星辉斜带"),
-        Preset(id: "HK", title: "中国红 Crimson", subtitle: "漆红 · 流金弧线"),
-        Preset(id: "GE", title: "格鲁吉亚 Slate", subtitle: "酒红石板 · 银白光弧"),
+        Preset(id: "AUTO", title: "自动匹配", subtitle: "按号码/国家自动匹配国旗与地标卡面"),
+        Preset(id: "GB", title: "英国 · 大本钟", subtitle: "米字旗色调 · 威斯敏斯特与泰晤士河"),
+        Preset(id: "DE", title: "德国 · 勃兰登堡门", subtitle: "黑红金浪潮 · 柏林电视塔"),
+        Preset(id: "PH", title: "菲律宾 · 马荣火山", subtitle: "蓝红金光芒 · 热带海湾"),
+        Preset(id: "GE", title: "格鲁吉亚 · 圣三一教堂", subtitle: "红白十字丝带 · 卡兹别克雪山"),
+        Preset(id: "JP", title: "日本 · 富士山与鸟居", subtitle: "和纸绯日 · 樱花湖畔"),
+        Preset(id: "TH", title: "泰国 · 郑王庙", subtitle: "红白蓝旗带 · 湄南河暮色"),
+        Preset(id: "US", title: "美国 · 自由女神像", subtitle: "星条暮光 · 曼哈顿天际线"),
+        Preset(id: "HK", title: "中国香港 · 维多利亚港", subtitle: "紫荆绯红 · 金色帆影"),
+        Preset(id: "CN", title: "中国 · 天坛与长城", subtitle: "漆红金云 · 远山暮辉"),
+        Preset(id: "SG", title: "新加坡 · 滨海湾金沙", subtitle: "红白暮色 · 擎天树倒影"),
+        Preset(id: "FR", title: "法国 · 埃菲尔铁塔", subtitle: "蓝白红水彩 · 塞纳河畔"),
         Preset(id: "OBSIDIAN", title: "曜石黑", subtitle: "极简深邃金属光泽"),
         Preset(id: "AURORA", title: "极光蓝", subtitle: "深蓝靛紫渐变光晕"),
         Preset(id: "EMERALD", title: "祖母绿", subtitle: "深林墨绿金属质感")
     ]
+
+    /// Maps supported theme/ISO keys to bundled flag+landmark artwork imagesets in Assets.xcassets.
+    static func bundledArtworkName(forThemeKey key: String) -> String? {
+        switch key.uppercased() {
+        case "GB": return "card_bg_gb"
+        case "DE": return "card_bg_de"
+        case "PH": return "card_bg_ph"
+        case "GE": return "card_bg_ge"
+        case "JP": return "card_bg_jp"
+        case "TH": return "card_bg_th"
+        case "US": return "card_bg_us"
+        case "HK": return "card_bg_hk"
+        case "CN": return "card_bg_cn"
+        case "SG": return "card_bg_sg"
+        case "FR": return "card_bg_fr"
+        default: return nil
+        }
+    }
 
     static func resolveISO(countryCode: String, phone: String, iccid: String) -> String? {
         if let iso = CountryLookup.iso(forPhoneNumber: phone) { return iso }
@@ -309,7 +330,8 @@ struct SimGoldChipView: View {
     }
 }
 
-/// Original full-bleed procedural SwiftUI artwork for physical SIM cards (zero external assets).
+/// Full-bleed country card artwork: uses bundled flag-color + world-landmark art when available,
+/// and falls back cleanly to rich procedural SwiftUI flag-color gradients for all other countries.
 struct CountryCardArtwork: View {
     let themeKey: String
     let seed: String
@@ -320,37 +342,66 @@ struct CountryCardArtwork: View {
             let h = geo.size.height
 
             ZStack {
-                baseLayer(w: w, h: h)
+                if let assetName = CountryCardTheme.bundledArtworkName(forThemeKey: themeKey),
+                   let uiImg = UIImage(named: assetName) {
+                    Image(uiImage: uiImg)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(width: w, height: h)
+                        .clipped()
 
-                // Subtle specular top-left gloss across the card
-                LinearGradient(
-                    colors: [
-                        Color.white.opacity(CountryCardTheme.usesLightBackground(themeKey: themeKey) ? 0.22 : 0.12),
-                        Color.clear,
-                        Color.black.opacity(CountryCardTheme.usesLightBackground(themeKey: themeKey) ? 0.06 : 0.22)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
+                    // Subtle top/bottom atmospheric scrim for crisp readability without muting the landmark art
+                    if !CountryCardTheme.usesLightBackground(themeKey: themeKey) {
+                        LinearGradient(
+                            colors: [
+                                Color.black.opacity(0.24),
+                                Color.clear,
+                                Color.black.opacity(0.18),
+                                Color.black.opacity(0.50)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    } else {
+                        LinearGradient(
+                            colors: [Color.clear, Color.clear, Color.black.opacity(0.28)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    }
+                } else {
+                    baseLayer(w: w, h: h)
 
-                // Very subtle wireless/globe arc watermark on top-center
-                Circle()
-                    .stroke(
-                        (CountryCardTheme.usesLightBackground(themeKey: themeKey) ? Color.black : Color.white)
-                            .opacity(0.06),
-                        lineWidth: 1
+                    // Subtle specular top-left gloss across procedural cards
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(CountryCardTheme.usesLightBackground(themeKey: themeKey) ? 0.22 : 0.12),
+                            Color.clear,
+                            Color.black.opacity(CountryCardTheme.usesLightBackground(themeKey: themeKey) ? 0.06 : 0.22)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
                     )
-                    .frame(width: w * 0.72, height: w * 0.72)
-                    .offset(x: w * 0.28, y: -h * 0.26)
 
-                Circle()
-                    .stroke(
-                        (CountryCardTheme.usesLightBackground(themeKey: themeKey) ? Color.black : Color.white)
-                            .opacity(0.05),
-                        lineWidth: 1
-                    )
-                    .frame(width: w * 0.48, height: w * 0.48)
-                    .offset(x: w * 0.28, y: -h * 0.26)
+                    // Very subtle wireless/globe arc watermark on top-center
+                    Circle()
+                        .stroke(
+                            (CountryCardTheme.usesLightBackground(themeKey: themeKey) ? Color.black : Color.white)
+                                .opacity(0.06),
+                            lineWidth: 1
+                        )
+                        .frame(width: w * 0.72, height: w * 0.72)
+                        .offset(x: w * 0.28, y: -h * 0.26)
+
+                    Circle()
+                        .stroke(
+                            (CountryCardTheme.usesLightBackground(themeKey: themeKey) ? Color.black : Color.white)
+                                .opacity(0.05),
+                            lineWidth: 1
+                        )
+                        .frame(width: w * 0.48, height: w * 0.48)
+                        .offset(x: w * 0.28, y: -h * 0.26)
+                }
             }
             .frame(width: w, height: h)
         }
