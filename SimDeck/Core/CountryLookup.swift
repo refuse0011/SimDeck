@@ -95,6 +95,26 @@ enum CountryLookup {
         return ""
     }
 
+    /// Formats an international phone number with two spaces after the matched ITU-T E.164 country code (e.g. "+44  7343139262").
+    static func formatPhoneWithTwoSpaces(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("+") else { return raw }
+        let digits = trimmed.dropFirst().filter(\.isNumber)
+        guard !digits.isEmpty else { return "+" }
+        // Match longest valid E.164 country code (3 -> 2 -> 1 digits)
+        for len in stride(from: min(3, digits.count), through: 1, by: -1) {
+            let prefix = String(digits.prefix(len))
+            if e164ToISO[prefix] != nil {
+                let rest = String(digits.dropFirst(len))
+                if rest.isEmpty {
+                    return "+\(prefix)"
+                }
+                return "+\(prefix)  \(rest)"
+            }
+        }
+        return "+\(digits)"
+    }
+
     // Complete ITU-T E.164 calling codes -> ISO 3166-1 alpha-2
     private static let e164ToISO: [String: String] = [
         // Zone 1

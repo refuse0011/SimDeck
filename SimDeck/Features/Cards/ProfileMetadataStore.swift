@@ -157,6 +157,12 @@ struct ProfileMetadataEditorSheet: View {
                     TextField("运营商（如：Lebara UK / VOXI）", text: $carrier)
                     TextField("绑定手机号（可选，用于短信/电话标记）", text: $phoneNumber)
                         .keyboardType(.phonePad)
+                        .onChange(of: phoneNumber) { _, newVal in
+                            let formatted = CountryLookup.formatPhoneWithTwoSpaces(newVal)
+                            if formatted != newVal {
+                                phoneNumber = formatted
+                            }
+                        }
                 }
 
                 Section("国旗 Emoji") {

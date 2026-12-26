@@ -199,3 +199,107 @@ struct CarrierIconView: View {
         }
     }
 }
+
+struct AppStoreIconPickerSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let initialQuery: String
+    let countryCode: String
+    let selectedURL: String?
+    let onSelect: (String?) -> Void
+
+    @State private var query = ""
+    @State private var candidates: [AppStoreIconCandidate] = []
+    @State private var isSearching = false
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("搜索 App Store 运营商 App") {
+                    HStack {
+                        TextField("例如 MyLebara / VOXI / MeinVodafone", text: $query)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        Button("搜索") {
+                            Task { await search() }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || isSearching)
+                    }
+                }
+                Section("选择图标") {
+                    if isSearching {
+                        HStack {
+                            Spacer()
+                            ProgressView()
+                            Text("正在从 App Store 拉取…").font(.caption).foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                    } else if candidates.isEmpty {
+                        Text("未找到匹配图标，可换个关键词重试")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(candidates) { item in
+                            Button {
+                                onSelect(item.artworkURL)
+                                dismiss()
+                            } label: {
+                                HStack(spacing: 12) {
+                                    CarrierIconView(iconURL: item.artworkURL, size: 46, fallbackFlag: nil, fallbackColors: [.blue, .indigo])
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(item.trackName)
+                                            .font(.subheadline.weight(.semibold))
+                                            .foregroundStyle(.primary)
+                                        if !item.sellerName.isEmpty {
+                                            Text(item.sellerName)
+                                                .font(.caption2)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                    }
+                                    Spacer()
+                                    if selectedURL == item.artworkURL {
+                                        Image(systemName: "checkmark.circle.fill")
+                                            .foregroundStyle(.green)
+                                    }
+                                }
+                                .padding(.vertical, 2)
+                            }
+                        }
+                    }
+                }
+                if selectedURL != nil {
+                    Section {
+                        Button("移除自定义图标", role: .destructive) {
+                            onSelect(nil)
+                            dismiss()
+                        }
+                    }
+                }
+            }
+            .navigationTitle("运营商图标 (App Store)")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .onAppear {
+                query = initialQuery
+                if !query.trimmingCharacters(in: .whitespaces).isEmpty {
+                    Task { await search() }
+                }
+            }
+        }
+    }
+
+    private func search() async {
+        isSearching = true
+        candidates = await CarrierIconStore.shared.searchIcons(
+            query: query,
+            countryCode: countryCode,
+            limit: 8
+        )
+        isSearching = false
+    }
+}

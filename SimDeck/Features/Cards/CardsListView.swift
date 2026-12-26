@@ -282,6 +282,8 @@ private struct AddSimCardSheet: View {
     @State private var phoneNumber = ""
     @State private var countryCode = ""
     @State private var kind: SimCardKind = .eSIM
+    @State private var selectedIconURL: String?
+    @State private var showIconPicker = false
     @State private var hasExpiry = true
     @State private var renewalCycleText = "90"
     @State private var expiryDate = Calendar.current.date(byAdding: .day, value: 90, to: Date()) ?? Date()
@@ -301,19 +303,57 @@ private struct AddSimCardSheet: View {
         NavigationStack {
             Form {
                 Section("基本信息") {
-                    TextField("卡片昵称（如：英国 Giffgaff）", text: $nickname)
-                    TextField("运营商", text: $carrier)
-                    TextField("ICCID", text: $iccid)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                    TextField("手机号码（可选）", text: $phoneNumber)
-                        .keyboardType(.phonePad)
-                    TextField("国家/地区代码（如：UK / HK）", text: $countryCode)
-                        .textInputAutocapitalization(.characters)
+                    LabeledContent("运营商图标") {
+                        Button {
+                            showIconPicker = true
+                        } label: {
+                            HStack(spacing: 8) {
+                                CarrierIconView(
+                                    iconURL: selectedIconURL,
+                                    size: 28,
+                                    fallbackFlag: nil,
+                                    fallbackColors: [.indigo, .blue]
+                                )
+                                Text(selectedIconURL == nil ? "从 App Store 获取" : "更换图标")
+                                    .font(.caption.weight(.semibold))
+                            }
+                        }
+                    }
+                    LabeledContent("昵称") {
+                        TextField("如：英国 Lebara", text: $nickname)
+                            .multilineTextAlignment(.trailing)
+                    }
+                    LabeledContent("运营商") {
+                        TextField("例如 Lebara UK / VOXI", text: $carrier)
+                            .multilineTextAlignment(.trailing)
+                    }
                     Picker("卡片类型", selection: $kind) {
                         ForEach(SimCardKind.allCases) { item in
                             Text(item.displayName).tag(item)
                         }
+                    }
+                    LabeledContent("国家/地区") {
+                        TextField("如 UK / DE / PH", text: $countryCode)
+                            .multilineTextAlignment(.trailing)
+                            .textInputAutocapitalization(.characters)
+                    }
+                    LabeledContent("手机号码") {
+                        TextField("+44  7xxxxxxxxx", text: $phoneNumber)
+                            .multilineTextAlignment(.trailing)
+                            .keyboardType(.phonePad)
+                            .onChange(of: phoneNumber) { _, newVal in
+                                let formatted = CountryLookup.formatPhoneWithTwoSpaces(newVal)
+                                if formatted != newVal {
+                                    phoneNumber = formatted
+                                }
+                            }
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("ICCID").font(.caption).foregroundStyle(.secondary)
+                        TextField("输入 ICCID（可选）", text: $iccid)
+                            .font(.footnote.monospaced())
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                     }
                 }
 
@@ -367,6 +407,15 @@ private struct AddSimCardSheet: View {
                 }
             }
             .navigationTitle("添加卡片")
+            .sheet(isPresented: $showIconPicker) {
+                AppStoreIconPickerSheet(
+                    initialQuery: carrier.isEmpty ? nickname : carrier,
+                    countryCode: countryCode,
+                    selectedURL: selectedIconURL
+                ) { picked in
+                    selectedIconURL = picked
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }
@@ -393,9 +442,20 @@ private struct AddSimCardSheet: View {
             reminderLeadDays: reminderLeadDays
         )
         modelContext.insert(card)
+        if let url = selectedIconURL, !url.isEmpty {
+            CarrierIconStore.shared.setIconURL(url, forKey: card.id.uuidString)
+        }
+        let cleanICCID = card.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanICCID.isEmpty {
+            var meta = ProfileMetadataStore.shared.metadata(for: cleanICCID) ?? ProfileMetadata()
+            if !card.nickname.isEmpty { meta.nickname = card.nickname }
+            if !card.carrier.isEmpty { meta.carrier = card.carrier }
+            if !card.phoneNumber.isEmpty { meta.phoneNumber = card.phoneNumber }
+            ProfileMetadataStore.shared.setMetadata(meta, for: cleanICCID)
+        }
         Task {
             await container.reminderScheduler.scheduleReminder(for: card)
-            if !card.carrier.isEmpty {
+            if selectedIconURL == nil, !card.carrier.isEmpty {
                 await CarrierIconStore.shared.fetchAndAssignIfNeeded(
                     forKey: card.id.uuidString,
                     carrier: card.carrier,

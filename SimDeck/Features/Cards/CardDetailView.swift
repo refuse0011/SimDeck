@@ -14,9 +14,6 @@ struct CardDetailView: View {
     @State private var cycleDaysText: String = ""
     @State private var leadDaysText: String = ""
     @State private var showIconPicker = false
-    @State private var iconSearchQuery = ""
-    @State private var iconCandidates: [AppStoreIconCandidate] = []
-    @State private var isSearchingIcons = false
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -34,9 +31,7 @@ struct CardDetailView: View {
                 HStack(spacing: 14) {
                     let savedFlag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines)
                     Button {
-                        iconSearchQuery = card.carrier.isEmpty ? card.nickname : card.carrier
                         showIconPicker = true
-                        Task { await searchCarrierIcons() }
                     } label: {
                         CarrierIconView(
                             iconURL: iconStore.iconURL(forKey: card.id.uuidString),
@@ -69,16 +64,10 @@ struct CardDetailView: View {
             Section("卡片信息") {
                 LabeledContent("运营商图标") {
                     Button {
-                        iconSearchQuery = card.carrier.isEmpty ? card.nickname : card.carrier
                         showIconPicker = true
-                        Task { await searchCarrierIcons() }
                     } label: {
                         HStack(spacing: 6) {
-                            if isSearchingIcons {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: "arrow.down.app")
-                            }
+                            Image(systemName: "arrow.down.app")
                             Text(iconStore.iconURL(forKey: card.id.uuidString) == nil ? "从 App Store 获取" : "更换图标")
                                 .font(.caption.weight(.semibold))
                         }
@@ -109,10 +98,14 @@ struct CardDetailView: View {
                         .textInputAutocapitalization(.characters)
                 }
                 LabeledContent("手机号码") {
-                    TextField("+44...", text: $card.phoneNumber)
+                    TextField("+44  7xxxxxxxxx", text: $card.phoneNumber)
                         .multilineTextAlignment(.trailing)
                         .keyboardType(.phonePad)
-                        .onChange(of: card.phoneNumber) { _, _ in
+                        .onChange(of: card.phoneNumber) { _, newVal in
+                            let formatted = CountryLookup.formatPhoneWithTwoSpaces(newVal)
+                            if formatted != newVal {
+                                card.phoneNumber = formatted
+                            }
                             syncMetadataFromCard()
                         }
                 }
@@ -263,77 +256,15 @@ struct CardDetailView: View {
             }
         }
         .sheet(isPresented: $showIconPicker) {
-            NavigationStack {
-                Form {
-                    Section("搜索 App Store 运营商 App") {
-                        HStack {
-                            TextField("例如 MyLebara / VOXI / MeinVodafone", text: $iconSearchQuery)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                            Button("搜索") {
-                                Task { await searchCarrierIcons() }
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                            .disabled(iconSearchQuery.trimmingCharacters(in: .whitespaces).isEmpty || isSearchingIcons)
-                        }
-                    }
-                    Section("选择图标") {
-                        if isSearchingIcons {
-                            HStack {
-                                Spacer()
-                                ProgressView()
-                                Text("正在从 App Store 拉取…").font(.caption).foregroundStyle(.secondary)
-                                Spacer()
-                            }
-                        } else if iconCandidates.isEmpty {
-                            Text("未找到匹配图标，可换个关键词重试")
-                                .font(.footnote)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(iconCandidates) { item in
-                                Button {
-                                    iconStore.setIconURL(item.artworkURL, forKey: card.id.uuidString)
-                                    showIconPicker = false
-                                } label: {
-                                    HStack(spacing: 12) {
-                                        CarrierIconView(iconURL: item.artworkURL, size: 46, fallbackFlag: nil, fallbackColors: [.blue, .indigo])
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.trackName)
-                                                .font(.subheadline.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                            if !item.sellerName.isEmpty {
-                                                Text(item.sellerName)
-                                                    .font(.caption2)
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                        }
-                                        Spacer()
-                                        if iconStore.iconURL(forKey: card.id.uuidString) == item.artworkURL {
-                                            Image(systemName: "checkmark.circle.fill")
-                                                .foregroundStyle(.green)
-                                        }
-                                    }
-                                    .padding(.vertical, 2)
-                                }
-                            }
-                        }
-                    }
-                    if iconStore.iconURL(forKey: card.id.uuidString) != nil {
-                        Section {
-                            Button("移除自定义图标", role: .destructive) {
-                                iconStore.clearIcon(forKey: card.id.uuidString)
-                                showIconPicker = false
-                            }
-                        }
-                    }
-                }
-                .navigationTitle("运营商图标 (App Store)")
-                .navigationBarTitleDisplayMode(.inline)
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("关闭") { showIconPicker = false }
-                    }
+            AppStoreIconPickerSheet(
+                initialQuery: card.carrier.isEmpty ? card.nickname : card.carrier,
+                countryCode: card.countryCode,
+                selectedURL: iconStore.iconURL(forKey: card.id.uuidString)
+            ) { picked in
+                if let picked {
+                    iconStore.setIconURL(picked, forKey: card.id.uuidString)
+                } else {
+                    iconStore.clearIcon(forKey: card.id.uuidString)
                 }
             }
         }
@@ -356,16 +287,6 @@ struct CardDetailView: View {
         .sheet(isPresented: $showingAddBill) {
             AddBillSheet(card: card)
         }
-    }
-
-    private func searchCarrierIcons() async {
-        isSearchingIcons = true
-        iconCandidates = await iconStore.searchIcons(
-            query: iconSearchQuery,
-            countryCode: card.countryCode,
-            limit: 8
-        )
-        isSearchingIcons = false
     }
 
     private func syncMetadataFromCard() {
