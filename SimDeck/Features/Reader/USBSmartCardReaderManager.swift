@@ -449,8 +449,18 @@ final class USBSmartCardReaderManager: ObservableObject {
         downloadLogs = []
 
         func appendLog(_ line: String) {
-            self.downloadLogs.append(line)
-            self.debugLogs.append("[DL] \(line)")
+            let f = DateFormatter()
+            f.dateFormat = "HH:mm:ss"
+            let stamped = "[\(f.string(from: Date()))] \(line)"
+            self.downloadLogs.append(stamped)
+            self.debugLogs.append("[DL] \(stamped)")
+        }
+
+        es9Client.setLogHandler { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.downloadLogs.append(msg)
+                self?.debugLogs.append("[DL] \(msg)")
+            }
         }
 
         do {

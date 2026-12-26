@@ -118,12 +118,24 @@ struct DownloadESIMSheet: View {
                 }
 
                 if !usbReader.downloadLogs.isEmpty {
-                    Section("下载进度日志") {
+                    Section {
                         ForEach(Array(usbReader.downloadLogs.enumerated()), id: \.offset) { _, line in
                             Text(line)
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                                 .textSelection(.enabled)
+                        }
+                    } header: {
+                        HStack {
+                            Text("下载进度日志（\(usbReader.downloadLogs.count)）")
+                            Spacer()
+                            Button {
+                                UIPasteboard.general.string = usbReader.downloadLogs.joined(separator: "\n")
+                            } label: {
+                                Label("复制日志", systemImage: "doc.on.doc")
+                                    .font(.caption.weight(.medium))
+                                    .textCase(nil)
+                            }
                         }
                     }
                 }

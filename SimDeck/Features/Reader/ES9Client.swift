@@ -354,11 +354,39 @@ final class ES9Client {
             headerData = rawResp
             respBody = Data()
         }
-        let firstLine = String(data: headerData, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
+        let headerStr = String(data: headerData, encoding: .utf8) ?? ""
+        let firstLine = headerStr.components(separatedBy: "\r\n").first ?? ""
         let parts = firstLine.split(separator: " ")
         let status = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
-        log?("ES9(NW) statusLine=\(firstLine)")
-        return (status, respBody)
+        let finalBody: Data
+        if headerStr.lowercased().contains("transfer-encoding: chunked") {
+            finalBody = decodeChunkedBody(respBody)
+        } else {
+            finalBody = respBody
+        }
+        log?("ES9(NW) statusLine=\(firstLine) len=\(finalBody.count)")
+        return (status, finalBody)
+    }
+
+    private static func decodeChunkedBody(_ data: Data) -> Data {
+        var result = Data()
+        var idx = data.startIndex
+        let crlf = Data("\r\n".utf8)
+        while idx < data.endIndex {
+            guard let lineEnd = data.range(of: crlf, in: idx..<data.endIndex) else { break }
+            let sizeStr = String(data: data.subdata(in: idx..<lineEnd.lowerBound), encoding: .ascii)?
+                .split(separator: ";").first?.trimmingCharacters(in: .whitespaces) ?? ""
+            guard let chunkSize = Int(sizeStr, radix: 16) else { break }
+            if chunkSize == 0 { break }
+            let start = lineEnd.upperBound
+            guard start + chunkSize <= data.endIndex else { break }
+            result.append(data.subdata(in: start..<(start + chunkSize)))
+            idx = start + chunkSize
+            if idx + 2 <= data.endIndex && data.subdata(in: idx..<(idx + 2)) == crlf {
+                idx += 2
+            }
+        }
+        return result.isEmpty ? data : result
     }
 
     func cancelSession(
@@ -391,12 +419,36 @@ final class ES9Client {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("gsma-rsp-lpad", forHTTPHeaderField: "User-Agent")
         request.setValue("gsma/rsp/v2.2.0", forHTTPHeaderField: "X-Admin-Protocol")
-        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
+        request.httpBody = bodyData
+        delegate.logHandler?("ES9 POST \(urlString) (body=\(bodyData.count)B)")
 
-        let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+        let data: Data
+        let statusCode: Int
+        do {
+            let (respData, response) = try await session.data(for: request)
+            data = respData
+            statusCode = (response as? HTTPURLResponse)?.statusCode ?? 0
+            delegate.logHandler?("ES9 HTTP \(statusCode) len=\(data.count)")
+        } catch let err as NSError where err.domain == NSURLErrorDomain && err.code == NSURLErrorSecureConnectionFailed {
+            delegate.logHandler?("ES9 URLSession TLS 失败 (code=\(err.code))，切换 NWConnection TLSv1.2+ 直连…")
+            let (nwStatus, nwData) = try await Self.postViaNWTLS(
+                host: cleanHost,
+                path: path,
+                body: bodyData,
+                log: delegate.logHandler
+            )
+            data = nwData
+            statusCode = nwStatus
+        } catch {
+            let ns = error as NSError
+            delegate.logHandler?("ES9 ERR domain=\(ns.domain) code=\(ns.code) desc=\(ns.localizedDescription)")
+            throw error
+        }
+
+        if !(200...299).contains(statusCode) {
             let text = String(data: data.prefix(256), encoding: .utf8) ?? ""
-            throw ES9Error.httpError(http.statusCode, text)
+            throw ES9Error.httpError(statusCode, text)
         }
 
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
