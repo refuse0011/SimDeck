@@ -345,15 +345,36 @@ final class ES9Client {
                                     break
                                 }
                             }
+                            log?("ES9(NW) hdrLen=\(r.upperBound) expectedTotal=\(expectedTotal.map(String.init) ?? "chunked/eof")")
                         }
                     }
                     if let expectedTotal, buf.count >= expectedTotal {
                         finish(.success(buf))
                         return
                     }
-                    if isComplete || err != nil {
+                    // For chunked responses, check for terminal 0-length chunk
+                    if expectedTotal == nil, buf.count > 16,
+                       let endMarker = "0\r\n\r\n".data(using: .utf8),
+                       buf.suffix(7).range(of: endMarker) != nil {
+                        finish(.success(buf))
+                        return
+                    }
+                    if let err {
+                        log?("ES9(NW) rxErr=\(err.localizedDescription) got=\(buf.count)B expected=\(expectedTotal.map(String.init) ?? "nil")")
                         if !buf.isEmpty { finish(.success(buf)) }
-                        else { finish(.failure(err ?? ES9Error.invalidResponse("NW TLS 空响应"))) }
+                        else { finish(.failure(err)) }
+                        return
+                    }
+                    if isComplete {
+                        if let expectedTotal, buf.count < expectedTotal {
+                            // Keep waiting briefly in case only a TLS record/frame boundary signaled complete
+                            log?("ES9(NW) partial isComplete got=\(buf.count)B/\(expectedTotal)B, continue reading…")
+                            readMore()
+                            return
+                        }
+                        log?("ES9(NW) eof isComplete got=\(buf.count)B")
+                        if !buf.isEmpty { finish(.success(buf)) }
+                        else { finish(.failure(ES9Error.invalidResponse("NW TLS 空响应"))) }
                         return
                     }
                     readMore()
