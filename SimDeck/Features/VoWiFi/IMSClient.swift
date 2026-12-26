@@ -169,6 +169,8 @@ final class IMSClient: @unchecked Sendable {
     private var activeCallIsIncoming: Bool = false
     private var activeCallRecordRoute: String?
     private var activeIncomingInviteHeaders: [String: String]?
+    private var rtpTxCount: Int = 0
+    private var rtpRxCount: Int = 0
 
     init(
         session: IKEv2Session,
@@ -1034,21 +1036,30 @@ final class IMSClient: @unchecked Sendable {
 
     private func clearCallState() {
         rtpEngine.stop()
-        callLock.lock()
-        activeCallID = nil
-        activeCallFromTag = ""
-        activeCallToTag = nil
-        activeCallFromHeader = ""
-        activeCallToHeader = ""
-        activeCallRemoteTarget = ""
-        activeCallRemoteIP = ""
-        activeCallRemoteRTPPort = 0
-        activeCallLocalRTPPort = 0
-        activeCallConnected = false
-        activeCallIsIncoming = false
-        activeCallRecordRoute = nil
-        activeIncomingInviteHeaders = nil
-        callLock.unlock()
+        let stats: (tx: Int, rx: Int, hadCall: Bool) = withCallLock {
+            let had = (activeCallID != nil)
+            let tx = rtpTxCount
+            let rx = rtpRxCount
+            rtpTxCount = 0
+            rtpRxCount = 0
+            activeCallID = nil
+            activeCallFromTag = ""
+            activeCallToTag = nil
+            activeCallFromHeader = ""
+            activeCallToHeader = ""
+            activeCallRemoteTarget = ""
+            activeCallRemoteIP = ""
+            activeCallRemoteRTPPort = 0
+            activeCallLocalRTPPort = 0
+            activeCallConnected = false
+            activeCallIsIncoming = false
+            activeCallRecordRoute = nil
+            activeIncomingInviteHeaders = nil
+            return (tx, rx, had)
+        }
+        if stats.hadCall && (stats.tx > 0 || stats.rx > 0) {
+            log("   [RTP 统计] 发送=\(stats.tx) 包, 接收=\(stats.rx) 包")
+        }
     }
 
     private func startRTPMedia(remoteIP: String, remotePort: UInt16, payloadType: UInt8) {
@@ -1056,19 +1067,26 @@ final class IMSClient: @unchecked Sendable {
             log("⚠️ SDP 缺少远端 RTP 地址，跳过音频启动")
             return
         }
-        callLock.lock()
-        let localRTP = activeCallLocalRTPPort
-        let localIP = activeLocalIP
-        let useIPv6 = activeUseIPv6
-        callLock.unlock()
+        let params: (localRTP: UInt16, localIP: String, useIPv6: Bool) = withCallLock {
+            rtpTxCount = 0
+            rtpRxCount = 0
+            return (activeCallLocalRTPPort, activeLocalIP, activeUseIPv6)
+        }
 
         rtpEngine.start(payloadType: payloadType) { [weak self] rtpPacket in
             guard let self else { return }
-            self.sendRTPPacket(rtpPacket, localIP: localIP, localPort: localRTP, remoteIP: remoteIP, remotePort: remotePort, useIPv6: useIPv6)
+            self.sendRTPPacket(rtpPacket, localIP: params.localIP, localPort: params.localRTP, remoteIP: remoteIP, remotePort: remotePort, useIPv6: params.useIPv6)
         }
     }
 
     private func sendRTPPacket(_ rtpData: Data, localIP: String, localPort: UInt16, remoteIP: String, remotePort: UInt16, useIPv6: Bool) {
+        let count = withCallLock { () -> Int in
+            rtpTxCount += 1
+            return rtpTxCount
+        }
+        if count == 1 {
+            log("   [RTP TX] 首包已发 → \(remoteIP):\(remotePort) (\(rtpData.count)B)")
+        }
         if useIPv6 {
             guard let udp = IPv6UDPPacket.buildUDP(srcIP: localIP, srcPort: localPort, dstIP: remoteIP, dstPort: remotePort, payload: rtpData),
                   let pkt = IPv6UDPPacket.buildPacket(srcIP: localIP, dstIP: remoteIP, nextHeader: 17, payload: udp) else {
@@ -1346,7 +1364,15 @@ final class IMSClient: @unchecked Sendable {
             } else if p6.nextHeader == 17, p6.payload.count > 8 {
                 let dstP = (UInt16(p6.payload[2]) << 8) | UInt16(p6.payload[3])
                 if localRTP != 0 && dstP == localRTP {
-                    rtpEngine.playInboundRTP(p6.payload.subdata(in: 8..<p6.payload.count))
+                    let rtp = p6.payload.subdata(in: 8..<p6.payload.count)
+                    let rxCount = withCallLock { () -> Int in
+                        rtpRxCount += 1
+                        return rtpRxCount
+                    }
+                    if rxCount == 1 {
+                        log("   [RTP RX] 首包已收 [IPv6] :\(dstP) (\(rtp.count)B)")
+                    }
+                    rtpEngine.playInboundRTP(rtp)
                     return
                 }
                 rawSIP = p6.payload.subdata(in: 8..<p6.payload.count)
@@ -1359,6 +1385,13 @@ final class IMSClient: @unchecked Sendable {
             rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
         } else if let udp = IPv4UDPPacket.parse(innerIP) {
             if localRTP != 0 && udp.dstPort == localRTP {
+                let rxCount = withCallLock { () -> Int in
+                    rtpRxCount += 1
+                    return rtpRxCount
+                }
+                if rxCount == 1 {
+                    log("   [RTP RX] 首包已收 [IPv4] :\(udp.dstPort) (\(udp.payload.count)B)")
+                }
                 rtpEngine.playInboundRTP(udp.payload)
                 return
             }
@@ -1400,8 +1433,11 @@ final class IMSClient: @unchecked Sendable {
             if code > 0 {
                 log("← [IMS RX] \(code) \(reason)")
                 if code >= 400 {
-                    let preview = headerText.replacingOccurrences(of: "\r\n", with: " | ").prefix(260)
+                    let preview = headerText.replacingOccurrences(of: "\r\n", with: " | ").prefix(1000)
                     log("   [IMS 详情] \(preview)")
+                    if !bodyData.isEmpty, let bodyText = String(data: bodyData, encoding: .utf8) {
+                        log("   [IMS 体] \(bodyText.replacingOccurrences(of: "\r\n", with: " | ").prefix(400))")
+                    }
                 }
             }
             handleCallSIPResponse(code: code, reason: reason, headers: headers, bodyData: bodyData)
@@ -1556,7 +1592,9 @@ final class IMSClient: @unchecked Sendable {
         callLock.unlock()
 
         if code == 180 || code == 183 {
-            log("📞 对方振铃中 (\(code) \(reason))")
+            let sdpInfo = !remoteIP.isEmpty ? " SDP=\(remoteIP):\(remotePort) PT=\(pt)" : ""
+            let reqHdr = headers["require"].map { " Require=\($0)" } ?? ""
+            log("📞 对方振铃中 (\(code) \(reason))\(sdpInfo)\(reqHdr)")
             cb?(.ringing(number))
             return
         }
@@ -1571,7 +1609,14 @@ final class IMSClient: @unchecked Sendable {
 
         if code >= 400 {
             sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: origBranch)
-            log("❌ 呼叫被拒绝或失败：\(code) \(reason)")
+            var diagParts: [String] = []
+            for k in ["reason", "warning", "require", "unsupported", "retry-after"] {
+                if let v = headers[k], !v.isEmpty {
+                    diagParts.append("\(k)=\(v)")
+                }
+            }
+            let diagText = diagParts.isEmpty ? "" : " [\(diagParts.joined(separator: "; "))]"
+            log("❌ 呼叫被拒绝或失败：\(code) \(reason)\(diagText)")
             clearCallState()
             cb?(.ended("呼叫失败 (\(code))"))
         }

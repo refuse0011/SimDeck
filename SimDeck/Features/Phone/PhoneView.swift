@@ -6,6 +6,7 @@ struct PhoneView: View {
 
     @State private var dialedNumber: String = ""
     @State private var now: Date = Date()
+    @State private var showCallLogs: Bool = true
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private let keypadRows: [[(digit: String, letters: String)]] = [
@@ -34,14 +35,18 @@ struct PhoneView: View {
                             HStack(alignment: .top, spacing: 20) {
                                 dialerCard
                                     .frame(maxWidth: 420)
-                                recentCallsCard
-                                    .frame(maxWidth: .infinity)
+                                VStack(spacing: 16) {
+                                    recentCallsCard
+                                    callLogsCard
+                                }
+                                .frame(maxWidth: .infinity)
                             }
                         } else {
                             dialerCard
                             if !voWiFiManager.callHistory.isEmpty {
                                 recentCallsCard
                             }
+                            callLogsCard
                         }
                     }
                 }
@@ -352,6 +357,80 @@ struct PhoneView: View {
                     .buttonStyle(.plain)
                     if rec.id != voWiFiManager.callHistory.last?.id {
                         Divider()
+                    }
+                }
+            }
+        }
+        .padding(16)
+        .simDeckCard()
+    }
+
+    private var callLogsCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showCallLogs.toggle()
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: showCallLogs ? "chevron.down" : "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.secondary)
+                        Text("通话与信令日志 (\(voWiFiManager.logs.count))")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                    }
+                }
+                .buttonStyle(.plain)
+
+                Spacer()
+
+                if !voWiFiManager.logs.isEmpty {
+                    Button("复制") {
+                        UIPasteboard.general.string = voWiFiManager.formattedLogs()
+                    }
+                    .font(.caption)
+                    Button("清空") {
+                        voWiFiManager.clearLogs()
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+            }
+
+            if showCallLogs {
+                if voWiFiManager.logs.isEmpty {
+                    Text("暂无日志，发起或接听通话后会在这里显示 SIP 与 RTP 诊断信息。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 8)
+                } else {
+                    ScrollViewReader { proxy in
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(voWiFiManager.logs.enumerated()), id: \.offset) { idx, line in
+                                    Text(line)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .id(idx)
+                                }
+                            }
+                            .padding(8)
+                        }
+                        .frame(maxHeight: 240)
+                        .background(Color(.tertiarySystemGroupedBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        .onChange(of: voWiFiManager.logs.count) { _, newCount in
+                            if newCount > 0 {
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    proxy.scrollTo(newCount - 1, anchor: .bottom)
+                                }
+                            }
+                        }
                     }
                 }
             }
