@@ -604,19 +604,19 @@ final class USBSmartCardReaderManager: ObservableObject {
             )
             appendLog("   BPP 大小: \(bppResp.boundProfilePackage.count) bytes")
 
-            // 9. ES10b LoadBoundProfilePackage (BF36)
+            // 9. ES10b LoadBoundProfilePackage (BF36) streamed in SGP.22 §5.7.16 segments
             appendLog("7/7 写入 Profile 到 eSIM 芯片（请勿拔出读卡器）…")
-            let loadResp = try await Self.sendES10(
+            let loadResp = try await Self.streamBoundProfilePackage(
                 card: card,
-                payload: bppResp.boundProfilePackage,
-                label: "LoadBPP",
-                logs: &stepLogs
+                bpp: bppResp.boundProfilePackage,
+                appendLog: appendLog
             )
 
-            // Inspect ProfileInstallationResult (BF37) -> finalResult (A2) -> successResult (A0) / errorResult (A1)
+            // Inspect ProfileInstallationResult (BF37) -> ProfileInstallationResultData (BF27) -> finalResult (A2)
             let resNodes = BERTLV.parse(loadResp)
-            if let bf37 = resNodes.first(where: { $0.tag == 0xBF37 }),
-               let finalRes = bf37.first(tag: 0xA2) {
+            let bf37 = resNodes.first(where: { $0.tag == 0xBF37 })
+            let bf27 = bf37?.first(tag: 0xBF27) ?? bf37
+            if let finalRes = bf27?.first(tag: 0xA2) {
                 if finalRes.first(tag: 0xA0) != nil {
                     appendLog("✅ 下载并写入成功！")
                 } else if let errRes = finalRes.first(tag: 0xA1) {
@@ -635,6 +635,150 @@ final class USBSmartCardReaderManager: ObservableObject {
             self.downloadError = error.localizedDescription
             self.isDownloading = false
         }
+    }
+
+    /// Reads a raw BER-TLV element header at `offset` without re-encoding bytes.
+    private static func readRawTLV(in data: Data, at offset: Int) -> (tag: UInt32, headerEnd: Int, totalEnd: Int)? {
+        let count = data.count
+        let b = [UInt8](data)
+        guard offset < count else { return nil }
+        var i = offset
+        var tag: UInt32 = UInt32(b[i])
+        i += 1
+        if (tag & 0x1F) == 0x1F {
+            while i < count {
+                let next = b[i]
+                i += 1
+                tag = (tag << 8) | UInt32(next)
+                if (next & 0x80) == 0 { break }
+            }
+        }
+        guard i < count else { return nil }
+        let lenByte = b[i]
+        i += 1
+        let valueLen: Int
+        if (lenByte & 0x80) == 0 {
+            valueLen = Int(lenByte)
+        } else {
+            let numLenBytes = Int(lenByte & 0x7F)
+            guard numLenBytes > 0, numLenBytes <= 4, i + numLenBytes <= count else { return nil }
+            var l = 0
+            for _ in 0..<numLenBytes {
+                l = (l << 8) | Int(b[i])
+                i += 1
+            }
+            valueLen = l
+        }
+        let headerEnd = i
+        let totalEnd = headerEnd + valueLen
+        guard totalEnd <= count else { return nil }
+        return (tag, headerEnd, totalEnd)
+    }
+
+    /// Streams a BoundProfilePackage (BF36) into the eUICC in exact GSMA SGP.22 §5.7.16 segments
+    /// so the chip never runs out of APDU/RAM buffer (fixes SW=6A84).
+    private static func streamBoundProfilePackage(
+        card: TKSmartCard,
+        bpp: Data,
+        appendLog: (String) -> Void
+    ) async throws -> Data {
+        guard let root = readRawTLV(in: bpp, at: 0), root.tag == 0xBF36 else {
+            throw EUICCError.downloadFailed("BPP 根节点不是 BF36")
+        }
+
+        // Collect direct children of BF36 with exact byte ranges
+        var children: [(tag: UInt32, start: Int, headerEnd: Int, end: Int)] = []
+        var cursor = root.headerEnd
+        while cursor < root.totalEnd {
+            guard let child = readRawTLV(in: bpp, at: cursor) else { break }
+            children.append((child.tag, cursor, child.headerEnd, child.totalEnd))
+            cursor = child.totalEnd
+        }
+
+        guard let initSC = children.first(where: { $0.tag == 0xBF23 }) else {
+            throw EUICCError.downloadFailed("BPP 缺少 InitialiseSecureChannel (BF23)")
+        }
+
+        var dummyLogs: [String] = []
+        var lastResult = Data()
+
+        func sendSegment(_ seg: Data, label: String) async throws -> Data {
+            dummyLogs.removeAll()
+            let r = try await sendES10(card: card, payload: seg, label: label, logs: &dummyLogs)
+            if !r.isEmpty { lastResult = r }
+            return r
+        }
+
+        // 1. BF36 header + BF23
+        let seg1 = bpp.subdata(in: 0..<initSC.end)
+        let r1 = try await sendSegment(seg1, label: "BPP-BF23")
+        appendLog("   [BPP] 1/5 BF23 完成 (\(seg1.count)B, resp=\(r1.count)B)")
+        if !r1.isEmpty && BERTLV.parse(r1).contains(where: { $0.tag == 0xBF37 }) {
+            return r1
+        }
+
+        // 2. A0: firstSequenceOf87 (sent whole)
+        if let a0 = children.first(where: { $0.tag == 0xA0 }) {
+            let seg = bpp.subdata(in: a0.start..<a0.end)
+            let r = try await sendSegment(seg, label: "BPP-A0")
+            appendLog("   [BPP] 2/5 A0 完成 (\(seg.count)B, resp=\(r.count)B)")
+            if !r.isEmpty && BERTLV.parse(r).contains(where: { $0.tag == 0xBF37 }) {
+                return r
+            }
+        }
+
+        // 3. A1: sequenceOf88 (header first, then each 88 element individually)
+        if let a1 = children.first(where: { $0.tag == 0xA1 }) {
+            let hdr = bpp.subdata(in: a1.start..<a1.headerEnd)
+            _ = try await sendSegment(hdr, label: "BPP-A1h")
+            var c = a1.headerEnd
+            var count88 = 0
+            while c < a1.end {
+                guard let elem = readRawTLV(in: bpp, at: c) else { break }
+                let seg = bpp.subdata(in: c..<elem.totalEnd)
+                let r = try await sendSegment(seg, label: "BPP-88")
+                count88 += 1
+                if !r.isEmpty && BERTLV.parse(r).contains(where: { $0.tag == 0xBF37 }) {
+                    return r
+                }
+                c = elem.totalEnd
+            }
+            appendLog("   [BPP] 3/5 A1 完成 (\(count88) 个 88 段)")
+        }
+
+        // 4. A2: secondSequenceOf87 (optional, sent whole)
+        if let a2 = children.first(where: { $0.tag == 0xA2 }) {
+            let seg = bpp.subdata(in: a2.start..<a2.end)
+            let r = try await sendSegment(seg, label: "BPP-A2")
+            appendLog("   [BPP] 4/5 A2 完成 (\(seg.count)B, resp=\(r.count)B)")
+            if !r.isEmpty && BERTLV.parse(r).contains(where: { $0.tag == 0xBF37 }) {
+                return r
+            }
+        }
+
+        // 5. A3: sequenceOf86 (header first, then each 86 element individually)
+        if let a3 = children.first(where: { $0.tag == 0xA3 }) {
+            let hdr = bpp.subdata(in: a3.start..<a3.headerEnd)
+            _ = try await sendSegment(hdr, label: "BPP-A3h")
+            var c = a3.headerEnd
+            var count86 = 0
+            while c < a3.end {
+                guard let elem = readRawTLV(in: bpp, at: c) else { break }
+                let seg = bpp.subdata(in: c..<elem.totalEnd)
+                let r = try await sendSegment(seg, label: "BPP-86")
+                count86 += 1
+                if !r.isEmpty {
+                    appendLog("   [BPP] 5/5 A3 第 \(count86) 段返回 resp=\(r.count)B")
+                    if BERTLV.parse(r).contains(where: { $0.tag == 0xBF37 }) {
+                        return r
+                    }
+                }
+                c = elem.totalEnd
+            }
+            appendLog("   [BPP] 5/5 A3 完成 (共 \(count86) 段)")
+        }
+
+        return lastResult
     }
 
     private static func hexToData(_ hex: String) -> Data {
