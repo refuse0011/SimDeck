@@ -95,6 +95,34 @@ enum CountryLookup {
         return ""
     }
 
+    static let supportedCurrencies: [String] = [
+        "CNY", "USD", "GBP", "EUR", "PHP", "HKD", "JPY", "THB",
+        "SGD", "GEL", "KRW", "MYR", "TWD", "MOP", "AUD", "CAD"
+    ]
+
+    static func defaultCurrency(forISO iso: String?) -> String {
+        guard let iso = iso?.uppercased() else { return "CNY" }
+        switch iso {
+        case "GB", "GI": return "GBP"
+        case "DE", "FR", "ES", "IT", "NL", "IE", "PT", "AT", "BE", "FI", "GR", "LU", "SI", "SK", "EE", "LV", "LT", "CY", "MT", "HR": return "EUR"
+        case "PH": return "PHP"
+        case "JP": return "JPY"
+        case "HK": return "HKD"
+        case "MO": return "MOP"
+        case "TW": return "TWD"
+        case "TH": return "THB"
+        case "SG": return "SGD"
+        case "MY": return "MYR"
+        case "GE": return "GEL"
+        case "KR": return "KRW"
+        case "US", "PR": return "USD"
+        case "CA": return "CAD"
+        case "AU": return "AUD"
+        case "CN": return "CNY"
+        default: return "USD"
+        }
+    }
+
     /// Returns the ITU-T E.164 calling code (digits only, e.g. "63" for "PH", "44" for "GB").
     static func callingCode(forISO iso: String) -> String? {
         let upper = iso.uppercased()

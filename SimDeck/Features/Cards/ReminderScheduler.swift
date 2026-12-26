@@ -19,7 +19,16 @@ final class ReminderScheduler {
 
         guard card.autoRenewReminderEnabled, let expiry = card.expiryDate else { return }
 
-        let granted = await requestAuthorization()
+        let settings = await center.notificationSettings()
+        let granted: Bool
+        switch settings.authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            granted = true
+        case .notDetermined:
+            granted = await requestAuthorization()
+        default:
+            granted = false
+        }
         guard granted else { return }
 
         guard let fireDate = Calendar.current.date(

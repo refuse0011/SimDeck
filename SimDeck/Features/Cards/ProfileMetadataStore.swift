@@ -52,6 +52,20 @@ final class ProfileMetadataStore: ObservableObject {
         save()
     }
 
+    func exportAll() -> [String: ProfileMetadata] {
+        items
+    }
+
+    func mergeAll(_ incoming: [String: ProfileMetadata]) {
+        for (k, v) in incoming {
+            let key = normalizeICCID(k)
+            if !key.isEmpty && !v.isEmpty {
+                items[key] = v
+            }
+        }
+        save()
+    }
+
     func displayTitle(for profile: EUICCProfile) -> String {
         if let meta = metadata(for: profile.iccid) {
             let nick = meta.nickname.trimmingCharacters(in: .whitespacesAndNewlines)

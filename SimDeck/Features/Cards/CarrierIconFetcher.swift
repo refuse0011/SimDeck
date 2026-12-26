@@ -46,6 +46,17 @@ final class CarrierIconStore: ObservableObject {
         saveURLs()
     }
 
+    func exportURLs() -> [String: String] {
+        iconURLs
+    }
+
+    func mergeURLs(_ incoming: [String: String]) {
+        for (k, v) in incoming where !v.isEmpty {
+            iconURLs[k] = v
+        }
+        saveURLs()
+    }
+
     func image(forURL urlString: String) -> UIImage? {
         if let cached = memoryImages[urlString] { return cached }
         let file = diskPath(forURL: urlString)

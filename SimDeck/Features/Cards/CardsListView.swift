@@ -9,15 +9,33 @@ struct CardsListView: View {
 
     @State private var searchText = ""
     @State private var showingAddCard = false
+    @State private var showingBackupSheet = false
     @State private var editingMetaCard: SimCardRecord?
     @State private var editingAppearanceCard: SimCardRecord?
     @State private var confirmingKeepAliveCard: SimCardRecord?
     @State private var deletingCard: SimCardRecord?
     @State private var keepAliveRefreshToken = 0
+    @State private var activeFilter: CardFilter = .all
+    @State private var sortOption: CardSortOption = .expirySoonest
+    @State private var copiedToast: String?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var iconStore = CarrierIconStore.shared
     @ObservedObject private var visualStore = CardVisualStore.shared
+    @ObservedObject private var keepAliveStore = KeepAliveHistoryStore.shared
     private let successHaptic = UINotificationFeedbackGenerator()
+
+    private enum CardFilter: String, CaseIterable {
+        case all, expiringSoon, expired
+    }
+
+    private enum CardSortOption: String, CaseIterable, Identifiable {
+        case expirySoonest = "到期最近"
+        case newest = "最近添加"
+        case country = "按国家/地区"
+        case name = "按昵称"
+
+        var id: String { rawValue }
+    }
 
     private var gridColumns: [GridItem] {
         if sizeClass == .regular {
@@ -28,24 +46,62 @@ struct CardsListView: View {
 
     private var filteredCards: [SimCardRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !q.isEmpty else { return cards }
-        return cards.filter {
-            $0.nickname.localizedCaseInsensitiveContains(q) ||
-            $0.carrier.localizedCaseInsensitiveContains(q) ||
-            $0.iccid.localizedCaseInsensitiveContains(q) ||
-            $0.phoneNumber.localizedCaseInsensitiveContains(q)
+        var result = cards.filter { card in
+            switch activeFilter {
+            case .all:
+                return true
+            case .expiringSoon:
+                guard let d = card.daysUntilExpiry else { return false }
+                return d >= 0 && d <= 30
+            case .expired:
+                guard let d = card.daysUntilExpiry else { return false }
+                return d < 0
+            }
         }
+        if !q.isEmpty {
+            result = result.filter { card in
+                let meta = metadataStore.metadata(for: card.iccid)
+                return card.nickname.localizedCaseInsensitiveContains(q) ||
+                    card.carrier.localizedCaseInsensitiveContains(q) ||
+                    card.iccid.localizedCaseInsensitiveContains(q) ||
+                    card.phoneNumber.localizedCaseInsensitiveContains(q) ||
+                    card.countryCode.localizedCaseInsensitiveContains(q) ||
+                    (meta?.nickname.localizedCaseInsensitiveContains(q) ?? false) ||
+                    (meta?.carrier.localizedCaseInsensitiveContains(q) ?? false) ||
+                    (meta?.phoneNumber.localizedCaseInsensitiveContains(q) ?? false)
+            }
+        }
+        switch sortOption {
+        case .expirySoonest:
+            result.sort { ($0.daysUntilExpiry ?? Int.max) < ($1.daysUntilExpiry ?? Int.max) }
+        case .newest:
+            result.sort { $0.createdAt > $1.createdAt }
+        case .country:
+            result.sort {
+                let isoA = CountryCardTheme.resolveISO(countryCode: $0.countryCode, phone: $0.phoneNumber, iccid: $0.iccid) ?? "ZZ"
+                let isoB = CountryCardTheme.resolveISO(countryCode: $1.countryCode, phone: $1.phoneNumber, iccid: $1.iccid) ?? "ZZ"
+                return isoA == isoB ? $0.nickname < $1.nickname : isoA < isoB
+            }
+        case .name:
+            result.sort { $0.nickname.localizedCompare($1.nickname) == .orderedAscending }
+        }
+        return result
     }
 
     var body: some View {
         NavigationStack {
             Group {
-                if filteredCards.isEmpty {
-                    ContentUnavailableView(
-                        "暂无卡片",
-                        systemImage: "simcard",
-                        description: Text("点击右上角 + 添加 SIM / eSIM 卡片与保号提醒。")
-                    )
+                if cards.isEmpty {
+                    ContentUnavailableView {
+                        Label("暂无卡片", systemImage: "simcard")
+                    } description: {
+                        Text("添加你的 SIM / eSIM 卡片，享受国旗地标卡面、保号倒计时和本地提醒。")
+                    } actions: {
+                        Button("添加第一张卡片") {
+                            showingAddCard = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 } else {
                     ScrollView {
                         SimDeckAdaptiveContainer(maxWidth: 1120) {
@@ -53,51 +109,109 @@ struct CardsListView: View {
                                 summaryStrip
 
                                 HStack {
-                                    Text("全部卡片 (\(filteredCards.count))")
+                                    Text(activeFilter == .all ? "全部卡片 (\(filteredCards.count))" : "筛选结果 (\(filteredCards.count))")
                                         .font(.subheadline.weight(.semibold))
                                         .foregroundStyle(.secondary)
+                                    if activeFilter != .all {
+                                        Button("清除筛选") {
+                                            withAnimation(.easeInOut(duration: 0.2)) {
+                                                activeFilter = .all
+                                            }
+                                        }
+                                        .font(.caption2.weight(.semibold))
+                                    }
                                     Spacer()
+                                    Menu {
+                                        ForEach(CardSortOption.allCases) { opt in
+                                            Button {
+                                                withAnimation(.easeInOut(duration: 0.2)) {
+                                                    sortOption = opt
+                                                }
+                                            } label: {
+                                                Label(opt.rawValue, systemImage: sortOption == opt ? "checkmark" : "arrow.up.arrow.down")
+                                            }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "arrow.up.arrow.down")
+                                                .font(.caption2)
+                                            Text(sortOption.rawValue)
+                                                .font(.caption.weight(.medium))
+                                        }
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 5)
+                                        .background(Color(.secondarySystemGroupedBackground))
+                                        .clipShape(Capsule())
+                                    }
                                 }
                                 .padding(.horizontal, 2)
 
-                                LazyVGrid(columns: gridColumns, spacing: 16) {
-                                    ForEach(filteredCards) { card in
-                                        NavigationLink(destination: CardDetailView(card: card)) {
-                                            PhysicalSimCardView(
-                                                card: card,
-                                                metadataStore: metadataStore,
-                                                iconStore: iconStore,
-                                                visualStore: visualStore,
-                                                refreshToken: keepAliveRefreshToken,
-                                                onKeepAlive: {
-                                                    confirmingKeepAliveCard = card
+                                if filteredCards.isEmpty {
+                                    ContentUnavailableView(
+                                        "没有匹配的卡片",
+                                        systemImage: "line.3.horizontal.decrease.circle",
+                                        description: Text("尝试调整搜索关键词或切换筛选条件。")
+                                    )
+                                    .frame(maxWidth: .infinity)
+                                    .padding(.vertical, 24)
+                                } else {
+                                    LazyVGrid(columns: gridColumns, spacing: 16) {
+                                        ForEach(filteredCards) { card in
+                                            NavigationLink(destination: CardDetailView(card: card)) {
+                                                PhysicalSimCardView(
+                                                    card: card,
+                                                    metadataStore: metadataStore,
+                                                    iconStore: iconStore,
+                                                    visualStore: visualStore,
+                                                    refreshToken: keepAliveRefreshToken,
+                                                    onKeepAlive: {
+                                                        confirmingKeepAliveCard = card
+                                                    }
+                                                )
+                                            }
+                                            .buttonStyle(SimDeckPressButtonStyle(scale: 0.985))
+                                            .contextMenu {
+                                                let metaPhone = metadataStore.metadata(for: card.iccid)?.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                                                let copyPhone = metaPhone.isEmpty ? card.phoneNumber.trimmingCharacters(in: .whitespacesAndNewlines) : metaPhone
+                                                if !copyPhone.isEmpty {
+                                                    Button {
+                                                        UIPasteboard.general.string = copyPhone
+                                                        successHaptic.notificationOccurred(.success)
+                                                        copiedToast = "已复制 \(copyPhone)"
+                                                        Task { @MainActor in
+                                                            try? await Task.sleep(nanoseconds: 1_800_000_000)
+                                                            if copiedToast == "已复制 \(copyPhone)" {
+                                                                copiedToast = nil
+                                                            }
+                                                        }
+                                                    } label: {
+                                                        Label("复制手机号", systemImage: "doc.on.doc")
+                                                    }
                                                 }
-                                            )
-                                        }
-                                        .buttonStyle(SimDeckPressButtonStyle(scale: 0.985))
-                                        .contextMenu {
-                                            Button {
-                                                confirmingKeepAliveCard = card
-                                            } label: {
-                                                Label("确认保号（+\(max(1, card.renewalCycleDays))天）", systemImage: "checkmark.shield")
-                                            }
-                                            Button {
-                                                editingAppearanceCard = card
-                                            } label: {
-                                                Label("更换卡面背景", systemImage: "photo.on.rectangle.angled")
-                                            }
-                                            if !card.iccid.isEmpty {
                                                 Button {
-                                                    editingMetaCard = card
+                                                    confirmingKeepAliveCard = card
                                                 } label: {
-                                                    Label("编辑备注与元数据", systemImage: "note.text")
+                                                    Label("确认保号（+\(max(1, card.renewalCycleDays))天）", systemImage: "checkmark.shield")
                                                 }
-                                            }
-                                            Divider()
-                                            Button(role: .destructive) {
-                                                deletingCard = card
-                                            } label: {
-                                                Label("删除卡片", systemImage: "trash")
+                                                Button {
+                                                    editingAppearanceCard = card
+                                                } label: {
+                                                    Label("更换卡面背景", systemImage: "photo.on.rectangle.angled")
+                                                }
+                                                if !card.iccid.isEmpty {
+                                                    Button {
+                                                        editingMetaCard = card
+                                                    } label: {
+                                                        Label("编辑备注与元数据", systemImage: "note.text")
+                                                    }
+                                                }
+                                                Divider()
+                                                Button(role: .destructive) {
+                                                    deletingCard = card
+                                                } label: {
+                                                    Label("删除卡片", systemImage: "trash")
+                                                }
                                             }
                                         }
                                     }
@@ -110,16 +224,40 @@ struct CardsListView: View {
                     .background(Color(.systemGroupedBackground))
                 }
             }
+            .overlay(alignment: .top) {
+                if let toast = copiedToast {
+                    Text(toast)
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(Color.black.opacity(0.82))
+                        .clipShape(Capsule())
+                        .padding(.top, 8)
+                        .transition(.move(edge: .top).combined(with: .opacity))
+                        .animation(.spring(response: 0.25, dampingFraction: 0.8), value: copiedToast)
+                }
+            }
             .navigationTitle("我的卡片")
-            .searchable(text: $searchText, prompt: "搜索名称、运营商、ICCID 或号码")
+            .searchable(text: $searchText, prompt: "搜索名称、运营商、国家、ICCID 或号码")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingAddCard = true
-                    } label: {
-                        Image(systemName: "plus")
+                    HStack(spacing: 12) {
+                        Button {
+                            showingBackupSheet = true
+                        } label: {
+                            Image(systemName: "ellipsis.circle")
+                        }
+                        Button {
+                            showingAddCard = true
+                        } label: {
+                            Image(systemName: "plus")
+                        }
                     }
                 }
+            }
+            .sheet(isPresented: $showingBackupSheet) {
+                SimDeckBackupSheet(cards: cards)
             }
             .sheet(isPresented: $showingAddCard) {
                 AddSimCardSheet()
@@ -166,7 +304,11 @@ struct CardsListView: View {
             ) { card in
                 Button("取消", role: .cancel) { deletingCard = nil }
                 Button("删除", role: .destructive) {
-                    container.reminderScheduler.cancelReminder(for: card.id)
+                    let deletedID = card.id
+                    container.reminderScheduler.cancelReminder(for: deletedID)
+                    CardVisualStore.shared.removeAllData(for: deletedID)
+                    CarrierIconStore.shared.clearIcon(forKey: deletedID.uuidString)
+                    KeepAliveHistoryStore.shared.clear(for: deletedID)
                     modelContext.delete(card)
                     deletingCard = nil
                 }
@@ -180,26 +322,38 @@ struct CardsListView: View {
         let expiringSoon = cards.filter { ($0.daysUntilExpiry ?? 999) >= 0 && ($0.daysUntilExpiry ?? 999) <= 30 }.count
         let expired = cards.filter { ($0.daysUntilExpiry ?? 999) < 0 }.count
         return HStack(spacing: 10) {
-            summaryMetric(title: "总卡数", value: "\(cards.count)", color: Color.accentColor)
-            summaryMetric(title: "30天内到期", value: "\(expiringSoon)", color: expiringSoon > 0 ? .orange : .secondary)
-            summaryMetric(title: "已过期", value: "\(expired)", color: expired > 0 ? .red : .secondary)
+            summaryMetric(title: "总卡数", value: "\(cards.count)", color: Color.accentColor, filter: .all)
+            summaryMetric(title: "30天内到期", value: "\(expiringSoon)", color: expiringSoon > 0 ? .orange : .secondary, filter: .expiringSoon)
+            summaryMetric(title: "已过期", value: "\(expired)", color: expired > 0 ? .red : .secondary, filter: .expired)
         }
         .padding(.vertical, 4)
     }
 
-    private func summaryMetric(title: String, value: String, color: Color) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text(value)
-                .font(.title3.weight(.bold).monospacedDigit())
-                .foregroundStyle(color)
-            Text(title)
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+    private func summaryMetric(title: String, value: String, color: Color, filter: CardFilter) -> some View {
+        let isActive = activeFilter == filter
+        return Button {
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.78)) {
+                activeFilter = (activeFilter == filter && filter != .all) ? .all : filter
+            }
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(value)
+                    .font(.title3.weight(.bold).monospacedDigit())
+                    .foregroundStyle(color)
+                Text(title)
+                    .font(.caption2)
+                    .foregroundStyle(isActive ? color : .secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 10)
+            .simDeckCard(
+                cornerRadius: 14,
+                borderColor: isActive && filter != .all ? color.opacity(0.6) : (isActive && filter == .all ? Color.accentColor.opacity(0.35) : nil),
+                borderWidth: isActive ? 1.4 : 0.75
+            )
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .simDeckCard(cornerRadius: 14)
+        .buttonStyle(SimDeckPressButtonStyle(scale: 0.96))
     }
 
     private var recentActivityCard: some View {
@@ -266,14 +420,14 @@ struct CardsListView: View {
     }
 
     private func buildRecentActivities() -> [CardActivityItem] {
+        let _ = keepAliveStore.revision
         var list: [CardActivityItem] = []
         for card in cards {
-            let ts = UserDefaults.standard.double(forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
-            if ts > 0 {
-                let d = Date(timeIntervalSince1970: ts)
-                let expText = card.expiryDate.map { "至 \($0.formatted(date: .abbreviated, time: .omitted))" } ?? ""
+            let dates = keepAliveStore.dates(for: card.id).prefix(4)
+            for (idx, d) in dates.enumerated() {
+                let expText = idx == 0 ? (card.expiryDate.map { "至 \($0.formatted(date: .abbreviated, time: .omitted))" } ?? "") : ""
                 list.append(CardActivityItem(
-                    id: "ka-\(card.id.uuidString)",
+                    id: "ka-\(card.id.uuidString)-\(Int(d.timeIntervalSince1970))-\(idx)",
                     title: "\(card.nickname) · 已确认保号",
                     subtitle: "周期 \(max(1, card.renewalCycleDays)) 天 \(expText)",
                     date: d,
@@ -292,7 +446,7 @@ struct CardsListView: View {
                 ))
             }
         }
-        return Array(list.sorted { $0.date > $1.date }.prefix(6))
+        return Array(list.sorted { $0.date > $1.date }.prefix(8))
     }
 
     private func performKeepAlive(for card: SimCardRecord) {
@@ -300,7 +454,7 @@ struct CardsListView: View {
         let now = Date()
         let newExpiry = Calendar.current.date(byAdding: .day, value: days, to: now) ?? now
         card.expiryDate = newExpiry
-        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
+        KeepAliveHistoryStore.shared.record(for: card.id, at: now)
         keepAliveRefreshToken &+= 1
         successHaptic.notificationOccurred(.success)
         confirmingKeepAliveCard = nil
@@ -310,7 +464,7 @@ struct CardsListView: View {
     }
 }
 
-private struct PhysicalSimCardView: View {
+struct PhysicalSimCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.horizontalSizeClass) private var sizeClass
     let card: SimCardRecord
@@ -318,6 +472,8 @@ private struct PhysicalSimCardView: View {
     @ObservedObject var iconStore: CarrierIconStore
     @ObservedObject var visualStore: CardVisualStore
     let refreshToken: Int
+    var heightOverride: CGFloat? = nil
+    var showKeepAliveButton: Bool = true
     let onKeepAlive: () -> Void
 
     private var meta: ProfileMetadata? {
@@ -397,7 +553,8 @@ private struct PhysicalSimCardView: View {
     }
 
     private var cardHeight: CGFloat {
-        sizeClass == .regular ? 228 : 212
+        if let heightOverride { return heightOverride }
+        return sizeClass == .regular ? 228 : 212
     }
 
     var body: some View {
@@ -538,25 +695,27 @@ private struct PhysicalSimCardView: View {
 
                         Spacer(minLength: 4)
 
-                        Button {
-                            onKeepAlive()
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "checkmark.shield.fill")
-                                    .font(.system(size: 10, weight: .semibold))
-                                Text("保号")
-                                    .font(.system(size: 11, weight: .semibold))
+                        if showKeepAliveButton {
+                            Button {
+                                onKeepAlive()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "checkmark.shield.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text("保号")
+                                        .font(.system(size: 11, weight: .semibold))
+                                }
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(Color.accentColor.opacity(0.92))
+                                .clipShape(Capsule())
+                                .overlay(
+                                    Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.6)
+                                )
                             }
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(Color.accentColor.opacity(0.92))
-                            .clipShape(Capsule())
-                            .overlay(
-                                Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.6)
-                            )
+                            .buttonStyle(SimDeckPressButtonStyle())
                         }
-                        .buttonStyle(SimDeckPressButtonStyle())
                     }
 
                     // Row 2: Phone + privacy toggle + bill/cycle pill

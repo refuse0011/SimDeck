@@ -10,7 +10,6 @@ struct CardDetailView: View {
 
     @State private var showingAddBill = false
     @State private var showKeepAliveAlert = false
-    @State private var lastKeepAliveTS: Double = 0
     @State private var cycleDaysText: String = ""
     @State private var leadDaysText: String = ""
     @State private var showIconPicker = false
@@ -18,6 +17,7 @@ struct CardDetailView: View {
     @State private var countryResolveTask: Task<Void, Never>?
     @State private var matchedCountryHint: String?
     @ObservedObject private var visualStore = CardVisualStore.shared
+    @ObservedObject private var keepAliveStore = KeepAliveHistoryStore.shared
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -25,44 +25,40 @@ struct CardDetailView: View {
         metadataStore.metadata(for: card.iccid)
     }
 
+    private var keepAliveDates: [Date] {
+        let _ = keepAliveStore.revision
+        return keepAliveStore.dates(for: card.id)
+    }
+
     private var lastKeepAliveDate: Date? {
-        lastKeepAliveTS > 0 ? Date(timeIntervalSince1970: lastKeepAliveTS) : nil
+        keepAliveDates.first
+    }
+
+    private var suggestedISOFromNumber: String? {
+        guard card.countryCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return CountryLookup.iso(forPhoneNumber: card.phoneNumber) ?? CountryLookup.iso(forICCID: card.iccid)
     }
 
     var body: some View {
         Form {
             Section {
-                HStack(spacing: 14) {
-                    let savedFlag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines)
-                    Button {
-                        showIconPicker = true
-                    } label: {
-                        CarrierIconView(
-                            iconURL: iconStore.iconURL(forKey: card.id.uuidString),
-                            size: 56,
-                            fallbackFlag: savedFlag,
-                            fallbackColors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green])
-                        )
-                    }
-                    .buttonStyle(SimDeckPressButtonStyle())
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(card.nickname)
-                            .font(.title3.weight(.semibold))
-                            .lineLimit(1)
-                        Text(card.carrier.isEmpty ? "未填写运营商" : card.carrier)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                        HStack(spacing: 6) {
-                            SimDeckStatusPill(title: card.kind.displayName, color: Color.accentColor, showDot: false)
-                            if let days = card.daysUntilExpiry {
-                                let c: Color = days < 0 ? .red : (days <= 30 ? .orange : .green)
-                                SimDeckStatusPill(title: days < 0 ? "已过期 \(-days) 天" : "剩余 \(days) 天", color: c)
-                            }
-                        }
-                    }
-                    Spacer()
+                Button {
+                    showAppearancePicker = true
+                } label: {
+                    PhysicalSimCardView(
+                        card: card,
+                        metadataStore: metadataStore,
+                        iconStore: iconStore,
+                        visualStore: visualStore,
+                        refreshToken: keepAliveStore.revision,
+                        heightOverride: 186,
+                        showKeepAliveButton: false,
+                        onKeepAlive: {}
+                    )
                 }
-                .padding(.vertical, 6)
+                .buttonStyle(SimDeckPressButtonStyle(scale: 0.985))
+                .listRowInsets(EdgeInsets(top: 6, leading: 0, bottom: 6, trailing: 0))
+                .listRowBackground(Color.clear)
             }
 
             Section("卡片信息") {
@@ -91,6 +87,9 @@ struct CardDetailView: View {
                 LabeledContent("昵称") {
                     TextField("卡片昵称", text: $card.nickname)
                         .multilineTextAlignment(.trailing)
+                        .onChange(of: card.nickname) { _, _ in
+                            syncMetadataFromCard()
+                        }
                 }
                 LabeledContent("运营商") {
                     TextField("例如 Lebara UK / VOXI", text: $card.carrier)
@@ -125,6 +124,16 @@ struct CardDetailView: View {
                             .font(.caption2)
                             .foregroundStyle(Color.accentColor)
                             .frame(maxWidth: .infinity, alignment: .trailing)
+                    } else if let suggested = suggestedISOFromNumber {
+                        Button {
+                            commitCountryMatch(iso: suggested)
+                        } label: {
+                            Text("检测到 \(CountryLookup.flag(forISO: suggested)) \(CountryLookup.name(forISO: suggested)) · 点此填入 \(suggested)")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .buttonStyle(.plain)
                     }
                 }
                 LabeledContent("手机号码") {
@@ -265,6 +274,26 @@ struct CardDetailView: View {
                 }
             }
 
+            if !keepAliveDates.isEmpty {
+                Section("保号历史（最近 \(min(5, keepAliveDates.count)) 条）") {
+                    ForEach(Array(keepAliveDates.prefix(5).enumerated()), id: \.offset) { idx, dt in
+                        HStack {
+                            Image(systemName: idx == 0 ? "checkmark.shield.fill" : "clock")
+                                .font(.caption)
+                                .foregroundStyle(idx == 0 ? .green : .secondary)
+                            Text(dt.formatted(date: .abbreviated, time: .shortened))
+                                .font(.subheadline.monospacedDigit())
+                            Spacer()
+                            if idx == 0 {
+                                Text("最新")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundStyle(.green)
+                            }
+                        }
+                    }
+                }
+            }
+
             Section("备注") {
                 TextField("输入备注信息", text: $card.notes, axis: .vertical)
                     .lineLimit(3...6)
@@ -272,7 +301,7 @@ struct CardDetailView: View {
         }
         .navigationTitle(card.nickname)
         .onAppear {
-            lastKeepAliveTS = UserDefaults.standard.double(forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
+            _ = keepAliveStore.timestamps(for: card.id)
             cycleDaysText = String(max(1, card.renewalCycleDays))
             leadDaysText = String(max(1, card.reminderLeadDays))
             if iconStore.iconURL(forKey: card.id.uuidString) == nil, !card.carrier.isEmpty {
@@ -308,8 +337,7 @@ struct CardDetailView: View {
                 let days = max(1, card.renewalCycleDays)
                 let now = Date()
                 card.expiryDate = Calendar.current.date(byAdding: .day, value: days, to: now) ?? now
-                UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
-                lastKeepAliveTS = now.timeIntervalSince1970
+                KeepAliveHistoryStore.shared.record(for: card.id, at: now)
                 successHaptic.notificationOccurred(.success)
                 Task { await container.reminderScheduler.scheduleReminder(for: card) }
             }
@@ -368,6 +396,7 @@ struct CardDetailView: View {
         let iccid = card.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !iccid.isEmpty else { return }
         var existing = metadataStore.metadata(for: iccid) ?? ProfileMetadata()
+        existing.nickname = card.nickname
         existing.carrier = card.carrier
         existing.phoneNumber = card.phoneNumber
         metadataStore.setMetadata(existing, for: iccid)
@@ -398,16 +427,21 @@ private struct AddBillSheet: View {
                 TextField("金额", text: $amountText)
                     .keyboardType(.decimalPad)
                 Picker("币种", selection: $currency) {
-                    Text("CNY").tag("CNY")
-                    Text("USD").tag("USD")
-                    Text("GBP").tag("GBP")
-                    Text("HKD").tag("HKD")
-                    Text("EUR").tag("EUR")
-                    Text("JPY").tag("JPY")
+                    ForEach(CountryLookup.supportedCurrencies, id: \.self) { code in
+                        Text(code).tag(code)
+                    }
                 }
                 DatePicker("日期", selection: $date, displayedComponents: .date)
             }
             .navigationTitle("新增账单")
+            .onAppear {
+                let iso = CountryCardTheme.resolveISO(
+                    countryCode: card.countryCode,
+                    phone: card.phoneNumber,
+                    iccid: card.iccid
+                )
+                currency = CountryLookup.defaultCurrency(forISO: iso)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("取消") { dismiss() }

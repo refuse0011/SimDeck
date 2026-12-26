@@ -108,6 +108,44 @@ final class CardVisualStore: ObservableObject {
         revision &+= 1
     }
 
+    /// Removes all persisted visual customization when a card is deleted.
+    func removeAllData(for cardID: UUID) {
+        let key = cardID.uuidString
+        let file = bgDir.appendingPathComponent("\(key).jpg")
+        try? FileManager.default.removeItem(at: file)
+        memoryImages.removeValue(forKey: key)
+        themeOverrides.removeValue(forKey: key)
+        if let data = try? JSONEncoder().encode(themeOverrides) {
+            UserDefaults.standard.set(data, forKey: themeStorageKey)
+        }
+        if maskedCardIDs.remove(key) != nil {
+            UserDefaults.standard.set(Array(maskedCardIDs), forKey: maskedStorageKey)
+        }
+        revision &+= 1
+    }
+
+    func exportThemeOverrides() -> [String: String] {
+        themeOverrides
+    }
+
+    func exportMaskedCardIDs() -> [String] {
+        Array(maskedCardIDs)
+    }
+
+    func mergeVisualPrefs(themes: [String: String], masked: [String]) {
+        for (k, v) in themes {
+            themeOverrides[k] = v
+        }
+        if let data = try? JSONEncoder().encode(themeOverrides) {
+            UserDefaults.standard.set(data, forKey: themeStorageKey)
+        }
+        for id in masked {
+            maskedCardIDs.insert(id)
+        }
+        UserDefaults.standard.set(Array(maskedCardIDs), forKey: maskedStorageKey)
+        revision &+= 1
+    }
+
     private static func downscale(image: UIImage, maxDimension: CGFloat) -> UIImage {
         let size = image.size
         let longest = max(size.width, size.height)
