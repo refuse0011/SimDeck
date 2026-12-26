@@ -527,14 +527,13 @@ final class USBSmartCardReaderManager: ObservableObject {
                     BERTLV.encode(tag: 0xA1, value: Data())
                 ]
             )
-            let commonAuth = BERTLV.encode(
+            let ctxParams1 = BERTLV.encode(
                 tag: 0xA0,
                 children: [
                     BERTLV.encode(tag: 0x80, value: Data(lpa.matchingID.utf8)),
                     deviceInfo
                 ]
             )
-            let ctxParams1 = BERTLV.encode(tag: 0xA0, value: commonAuth)
             let authServerCmd = BERTLV.encode(
                 tag: 0xBF38,
                 children: [
