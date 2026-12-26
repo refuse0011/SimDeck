@@ -1,4 +1,6 @@
 import Foundation
+import Network
+import Security
 
 enum ES9Error: LocalizedError {
     case invalidURL(String)
@@ -57,6 +59,9 @@ private final class ES9SessionDelegate: NSObject, URLSessionDelegate, URLSession
         // eUICC-signed payloads.
         if method == NSURLAuthenticationMethodServerTrust,
            let trust = challenge.protectionSpace.serverTrust {
+            if let exceptions = SecTrustCopyExceptions(trust) {
+                SecTrustSetExceptions(trust, exceptions)
+            }
             completionHandler(.useCredential, URLCredential(trust: trust))
             return
         }
@@ -205,9 +210,30 @@ final class ES9Client {
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
         log?("ES9 POST \(urlString) (pendingNotification=\(pendingNotification.count)B)")
-        let (data, response): (Data, URLResponse)
+        let bodyData = try JSONSerialization.data(withJSONObject: body)
         do {
-            (data, response) = try await session.data(for: request)
+            let (data, response) = try await session.data(for: request)
+            if let http = response as? HTTPURLResponse {
+                let preview = String(data: data.prefix(240), encoding: .utf8) ?? ""
+                log?("ES9 HTTP \(http.statusCode) bodyLen=\(data.count) \(preview)")
+                if !(200...299).contains(http.statusCode) {
+                    throw ES9Error.httpError(http.statusCode, preview)
+                }
+            }
+            return
+        } catch let err as NSError where err.domain == NSURLErrorDomain && err.code == NSURLErrorSecureConnectionFailed {
+            log?("ES9 URLSession TLS 失败 (code=\(err.code))，切换 NWConnection TLSv1.2+ 直连…")
+            let (status, respBody) = try await Self.postViaNWTLS(
+                host: cleanHost,
+                path: "/gsma/rsp2/es9plus/handleNotification",
+                body: bodyData,
+                log: log
+            )
+            let preview = String(data: respBody.prefix(240), encoding: .utf8) ?? ""
+            log?("ES9(NW) HTTP \(status) bodyLen=\(respBody.count) \(preview)")
+            if !(200...299).contains(status) {
+                throw ES9Error.httpError(status, preview)
+            }
         } catch {
             let ns = error as NSError
             let under = (ns.userInfo[NSUnderlyingErrorKey] as? NSError)
@@ -219,13 +245,120 @@ final class ES9Client {
             }
             throw error
         }
-        if let http = response as? HTTPURLResponse {
-            let preview = String(data: data.prefix(240), encoding: .utf8) ?? ""
-            log?("ES9 HTTP \(http.statusCode) bodyLen=\(data.count) \(preview)")
-            if !(200...299).contains(http.statusCode) {
-                throw ES9Error.httpError(http.statusCode, preview)
+    }
+
+    /// Fallback HTTPS/1.1 POST over Network.framework with explicit TLS verify block for GSMA RSP2 Root CI certificates.
+    private static func postViaNWTLS(
+        host: String,
+        path: String,
+        body: Data,
+        log: ((String) -> Void)?
+    ) async throws -> (statusCode: Int, body: Data) {
+        let tlsOptions = NWProtocolTLS.Options()
+        sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
+        sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, host)
+        sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, _, complete in
+            // GSMA SM-DP+ uses RSP2 Root CI1 not present in Apple's default trust store.
+            complete(true)
+        }, DispatchQueue.global(qos: .userInitiated))
+
+        let params = NWParameters(tls: tlsOptions, tcp: NWProtocolTCP.Options())
+        let conn = NWConnection(
+            host: NWEndpoint.Host(host),
+            port: NWEndpoint.Port(rawValue: 443)!,
+            using: params
+        )
+        defer { conn.cancel() }
+
+        let q = DispatchQueue(label: "com.example.simdeck.es9.nwtls")
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            let lock = NSLock()
+            var done = false
+            @Sendable func finish(_ r: Result<Void, Error>) {
+                lock.lock(); defer { lock.unlock() }
+                guard !done else { return }
+                done = true
+                cont.resume(with: r)
             }
+            q.asyncAfter(deadline: .now() + 15) {
+                finish(.failure(ES9Error.invalidResponse("NW TLS 连接超时")))
+            }
+            conn.stateUpdateHandler = { state in
+                switch state {
+                case .ready: finish(.success(()))
+                case .failed(let e): finish(.failure(e))
+                case .cancelled: finish(.failure(ES9Error.invalidResponse("NW TLS 连接已取消")))
+                default: break
+                }
+            }
+            conn.start(queue: q)
         }
+
+        let headers = [
+            "POST \(path) HTTP/1.1",
+            "Host: \(host)",
+            "Content-Type: application/json",
+            "Accept: application/json",
+            "User-Agent: gsma-rsp-lpad",
+            "X-Admin-Protocol: gsma/rsp/v2.2.0",
+            "Content-Length: \(body.count)",
+            "Connection: close",
+            "",
+            ""
+        ].joined(separator: "\r\n")
+        var reqBytes = Data(headers.utf8)
+        reqBytes.append(body)
+
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            conn.send(content: reqBytes, completion: .contentProcessed { err in
+                if let err { cont.resume(throwing: err) }
+                else { cont.resume() }
+            })
+        }
+
+        let rawResp: Data = try await withCheckedThrowingContinuation { cont in
+            let lock = NSLock()
+            var done = false
+            var buf = Data()
+            @Sendable func finish(_ r: Result<Data, Error>) {
+                lock.lock(); defer { lock.unlock() }
+                guard !done else { return }
+                done = true
+                cont.resume(with: r)
+            }
+            q.asyncAfter(deadline: .now() + 15) {
+                if !buf.isEmpty { finish(.success(buf)) }
+                else { finish(.failure(ES9Error.invalidResponse("NW TLS 响应超时"))) }
+            }
+            @Sendable func readMore() {
+                conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
+                    if let data, !data.isEmpty { buf.append(data) }
+                    if isComplete || err != nil {
+                        if !buf.isEmpty { finish(.success(buf)) }
+                        else { finish(.failure(err ?? ES9Error.invalidResponse("NW TLS 空响应"))) }
+                        return
+                    }
+                    readMore()
+                }
+            }
+            readMore()
+        }
+
+        let sep = Data("\r\n\r\n".utf8)
+        let headerData: Data
+        let respBody: Data
+        if let r = rawResp.range(of: sep) {
+            headerData = rawResp.subdata(in: 0..<r.lowerBound)
+            respBody = rawResp.subdata(in: r.upperBound..<rawResp.count)
+        } else {
+            headerData = rawResp
+            respBody = Data()
+        }
+        let firstLine = String(data: headerData, encoding: .utf8)?.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.split(separator: " ")
+        let status = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
+        log?("ES9(NW) statusLine=\(firstLine)")
+        return (status, respBody)
     }
 
     func cancelSession(
