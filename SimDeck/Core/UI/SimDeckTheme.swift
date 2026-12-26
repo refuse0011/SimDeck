@@ -1,29 +1,45 @@
 import SwiftUI
 
 struct SimDeckCardModifier: ViewModifier {
+    @Environment(\.colorScheme) private var colorScheme
     var cornerRadius: CGFloat = 18
-    var borderColor: Color = Color.primary.opacity(0.06)
+    var borderColor: Color? = nil
     var borderWidth: CGFloat = 0.75
 
     func body(content: Content) -> some View {
+        let resolvedBorder: Color = {
+            if let borderColor { return borderColor }
+            return colorScheme == .dark ? Color.white.opacity(0.08) : Color.primary.opacity(0.06)
+        }()
         content
             .background(Color(.secondarySystemGroupedBackground))
             .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .stroke(borderColor, lineWidth: borderWidth)
+                    .stroke(resolvedBorder, lineWidth: borderWidth)
             )
-            .shadow(color: Color.black.opacity(0.035), radius: 8, x: 0, y: 2)
+            .shadow(color: colorScheme == .dark ? .clear : Color.black.opacity(0.04), radius: 10, x: 0, y: 3)
     }
 }
 
 extension View {
     func simDeckCard(
         cornerRadius: CGFloat = 18,
-        borderColor: Color = Color.primary.opacity(0.06),
+        borderColor: Color? = nil,
         borderWidth: CGFloat = 0.75
     ) -> some View {
         modifier(SimDeckCardModifier(cornerRadius: cornerRadius, borderColor: borderColor, borderWidth: borderWidth))
+    }
+}
+
+struct SimDeckPressButtonStyle: ButtonStyle {
+    var scale: CGFloat = 0.94
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? scale : 1.0)
+            .opacity(configuration.isPressed ? 0.85 : 1.0)
+            .animation(.spring(response: 0.22, dampingFraction: 0.72), value: configuration.isPressed)
     }
 }
 

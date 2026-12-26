@@ -5,16 +5,58 @@ struct CardDetailView: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var container: AppContainer
     @Bindable var card: SimCardRecord
+    @ObservedObject private var metadataStore = ProfileMetadataStore.shared
 
     @State private var showingAddBill = false
 
+    private var meta: ProfileMetadata? {
+        metadataStore.metadata(for: card.iccid)
+    }
+
     var body: some View {
         Form {
+            Section {
+                HStack(spacing: 14) {
+                    if let flag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines), !flag.isEmpty {
+                        Circle()
+                            .fill(Color.accentColor.opacity(0.12))
+                            .frame(width: 52, height: 52)
+                            .overlay(Text(flag).font(.system(size: 28)))
+                    } else {
+                        SimDeckIconBadge(
+                            systemImage: "simcard.fill",
+                            colors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green]),
+                            size: 52
+                        )
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(card.nickname)
+                            .font(.title3.weight(.semibold))
+                            .lineLimit(1)
+                        Text(meta?.carrier.isEmpty == false ? meta!.carrier : (card.carrier.isEmpty ? "未知运营商" : card.carrier))
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            SimDeckStatusPill(title: card.kind.displayName, color: Color.accentColor, showDot: false)
+                            if let days = card.daysUntilExpiry {
+                                let c: Color = days < 0 ? .red : (days <= 30 ? .orange : .green)
+                                SimDeckStatusPill(title: days < 0 ? "已过期 \(-days) 天" : "剩余 \(days) 天", color: c)
+                            }
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 6)
+            }
+
             Section("卡片信息") {
-                LabeledContent("运营商", value: card.carrier.isEmpty ? "—" : card.carrier)
+                LabeledContent("运营商", value: meta?.carrier.isEmpty == false ? meta!.carrier : (card.carrier.isEmpty ? "—" : card.carrier))
                 LabeledContent("类型", value: card.kind.displayName)
                 LabeledContent("国家/地区", value: card.countryCode.isEmpty ? "—" : card.countryCode)
-                LabeledContent("号码", value: card.phoneNumber.isEmpty ? "—" : card.phoneNumber)
+                LabeledContent("号码", value: meta?.phoneNumber.isEmpty == false ? meta!.phoneNumber : (card.phoneNumber.isEmpty ? "—" : card.phoneNumber))
+                if let note = meta?.planNote.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
+                    LabeledContent("套餐备注", value: note)
+                }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("ICCID").font(.caption).foregroundStyle(.secondary)
                     Text(card.iccid.isEmpty ? "—" : card.iccid)

@@ -33,22 +33,30 @@ struct CardsListView: View {
                     )
                 } else {
                     List {
-                        ForEach(filteredCards) { card in
-                            NavigationLink(destination: CardDetailView(card: card)) {
-                                SimCardRow(card: card, metadataStore: metadataStore)
-                            }
-                            .contextMenu {
-                                if !card.iccid.isEmpty {
-                                    Button {
-                                        editingMetaCard = card
-                                    } label: {
-                                        Label("编辑备注与元数据", systemImage: "note.text")
+                        Section {
+                            summaryStrip
+                                .listRowInsets(EdgeInsets())
+                                .listRowBackground(Color.clear)
+                        }
+                        Section("全部卡片 (\(filteredCards.count))") {
+                            ForEach(filteredCards) { card in
+                                NavigationLink(destination: CardDetailView(card: card)) {
+                                    SimCardRow(card: card, metadataStore: metadataStore)
+                                }
+                                .contextMenu {
+                                    if !card.iccid.isEmpty {
+                                        Button {
+                                            editingMetaCard = card
+                                        } label: {
+                                            Label("编辑备注与元数据", systemImage: "note.text")
+                                        }
                                     }
                                 }
                             }
+                            .onDelete(perform: deleteCards)
                         }
-                        .onDelete(perform: deleteCards)
                     }
+                    .listStyle(.insetGrouped)
                 }
             }
             .navigationTitle("我的卡片")
@@ -75,6 +83,32 @@ struct CardsListView: View {
                 )
             }
         }
+    }
+
+    private var summaryStrip: some View {
+        let expiringSoon = cards.filter { ($0.daysUntilExpiry ?? 999) >= 0 && ($0.daysUntilExpiry ?? 999) <= 30 }.count
+        let expired = cards.filter { ($0.daysUntilExpiry ?? 999) < 0 }.count
+        return HStack(spacing: 10) {
+            summaryMetric(title: "总卡数", value: "\(cards.count)", color: Color.accentColor)
+            summaryMetric(title: "30天内到期", value: "\(expiringSoon)", color: expiringSoon > 0 ? .orange : .secondary)
+            summaryMetric(title: "已过期", value: "\(expired)", color: expired > 0 ? .red : .secondary)
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func summaryMetric(title: String, value: String, color: Color) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(value)
+                .font(.title3.weight(.bold).monospacedDigit())
+                .foregroundStyle(color)
+            Text(title)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .simDeckCard(cornerRadius: 14)
     }
 
     private func deleteCards(at offsets: IndexSet) {

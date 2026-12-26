@@ -324,8 +324,7 @@ struct ReaderView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .simDeckCard()
     }
 
     // MARK: - Wi-Fi Calling Strip
@@ -371,6 +370,18 @@ struct ReaderView: View {
                 if voWiFiManager.isRunning {
                     ProgressView().controlSize(.small)
                 }
+                Button {
+                    showEPDGChecker = true
+                } label: {
+                    Image(systemName: "antenna.radiowaves.left.and.right")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .padding(6)
+                        .background(Color(.tertiarySystemFill))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(SimDeckPressButtonStyle())
+                .accessibilityLabel("检测 ePDG 可用性")
                 Menu {
                     Button {
                         showVoWiFiConfig = true
@@ -523,7 +534,11 @@ struct ReaderView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .background(Color.orange.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.orange.opacity(0.28), lineWidth: 0.75)
+        )
     }
 
     private var profilesSection: some View {
@@ -551,8 +566,7 @@ struct ReaderView: View {
                 }
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 28)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .simDeckCard()
             } else {
                 LazyVGrid(columns: gridColumns, spacing: 12) {
                     ForEach(usbReader.profiles) { profile in
@@ -617,8 +631,7 @@ struct ReaderView: View {
                     .disabled(usbReader.isBusy)
                 }
                 .padding(14)
-                .background(Color(.secondarySystemGroupedBackground))
-                .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                .simDeckCard()
             }
         }
     }
@@ -634,7 +647,11 @@ struct ReaderView: View {
         }
         .padding(12)
         .background(Color.orange.opacity(0.12))
-        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.orange.opacity(0.28), lineWidth: 0.75)
+        )
     }
 
     private var scannedLPACard: some View {
@@ -652,7 +669,7 @@ struct ReaderView: View {
             if let lpa = parsedLPA {
                 LabeledContent("SM-DP+", value: lpa.smdpAddress).font(.caption)
                 LabeledContent("Matching ID", value: lpa.matchingID.isEmpty ? "—" : lpa.matchingID).font(.caption)
-                Text("（Profile 扫码下载 SM-DP+ 协议将在下一阶段接入）")
+                Text("点击右上角 + 可直接扫码、选图或粘贴 LPA 下载写入此 eSIM。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             } else {
@@ -662,8 +679,7 @@ struct ReaderView: View {
             }
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .simDeckCard()
     }
 
     private var debugLogSection: some View {
@@ -697,8 +713,7 @@ struct ReaderView: View {
             .padding(.top, 4)
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .simDeckCard()
     }
 
     private var bleSection: some View {
@@ -740,8 +755,7 @@ struct ReaderView: View {
             .padding(.top, 8)
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .simDeckCard()
     }
 }
 
@@ -768,9 +782,7 @@ private struct ProfileTileView: View {
                         .font(.subheadline.weight(.semibold))
                         .lineLimit(1)
                     if profile.isEnabled {
-                        Circle()
-                            .fill(.green)
-                            .frame(width: 6, height: 6)
+                        SimDeckStatusPill(title: "使用中", color: .green)
                     }
                 }
                 Text(profile.maskedICCID)
@@ -801,7 +813,7 @@ private struct ProfileTileView: View {
         .padding(.vertical, 12)
         .simDeckCard(
             cornerRadius: 18,
-            borderColor: profile.isEnabled ? Color.green.opacity(0.45) : Color.primary.opacity(0.06),
+            borderColor: profile.isEnabled ? Color.green.opacity(0.45) : nil,
             borderWidth: profile.isEnabled ? 1.4 : 0.75
         )
     }

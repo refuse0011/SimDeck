@@ -22,59 +22,91 @@ struct GatewayView: View {
                             bonjourBrowser.start()
                         }
                     } label: {
-                        Label(
-                            bonjourBrowser.isSearching ? "停止搜索" : "搜索局域网网关",
-                            systemImage: "dot.radiowaves.left.and.right"
-                        )
+                        HStack(spacing: 12) {
+                            SimDeckIconBadge(
+                                systemImage: "dot.radiowaves.left.and.right",
+                                colors: bonjourBrowser.isSearching ? [.green, .teal] : [.blue, .indigo],
+                                size: 34
+                            )
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(bonjourBrowser.isSearching ? "正在搜索局域网网关…" : "搜索局域网网关")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                Text("_simdeck._tcp · _http._tcp")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            if bonjourBrowser.isSearching {
+                                ProgressView().controlSize(.small)
+                            }
+                        }
+                        .padding(.vertical, 2)
                     }
 
                     if let err = bonjourBrowser.lastError {
                         Text(err).font(.caption).foregroundStyle(.red)
                     }
 
-                    if bonjourBrowser.services.isEmpty {
-                        Text("暂未发现 _simdeck._tcp 或 _http._tcp 服务")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    } else {
+                    if !bonjourBrowser.services.isEmpty {
                         ForEach(bonjourBrowser.services) { svc in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(svc.name).font(.subheadline.weight(.medium))
-                                Text("\(svc.type) · \(svc.domain)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                            HStack(spacing: 10) {
+                                Image(systemName: "wifi.router")
+                                    .foregroundStyle(Color.accentColor)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(svc.name).font(.subheadline.weight(.medium))
+                                    Text("\(svc.type) · \(svc.domain)")
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
                 }
 
-                Section("已保存的网关") {
+                Section("已保存的网关 (\(endpoints.count))") {
                     if endpoints.isEmpty {
-                        Text("点击右上角 + 添加读卡器网关或蜂窝模块地址")
-                            .foregroundStyle(.secondary)
+                        ContentUnavailableView(
+                            "暂无网关",
+                            systemImage: "network",
+                            description: Text("点击右上角 + 添加读卡器网关或蜂窝模块地址。")
+                        )
+                        .listRowBackground(Color.clear)
                     } else {
                         ForEach(endpoints) { endpoint in
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack {
-                                    Text(endpoint.name).font(.headline)
-                                    Spacer()
-                                    if probingIDs.contains(endpoint.id) {
-                                        ProgressView().controlSize(.small)
-                                    } else {
-                                        Button("测速") {
-                                            Task { await probe(endpoint) }
+                            HStack(alignment: .top, spacing: 12) {
+                                let res = probeResults[endpoint.id]
+                                SimDeckIconBadge(
+                                    systemImage: "server.rack",
+                                    colors: res == nil ? [.indigo, .blue] : (res!.isReachable ? [.green, .teal] : [.red, .orange]),
+                                    size: 38
+                                )
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack {
+                                        Text(endpoint.name)
+                                            .font(.subheadline.weight(.semibold))
+                                            .lineLimit(1)
+                                        Spacer()
+                                        if probingIDs.contains(endpoint.id) {
+                                            ProgressView().controlSize(.small)
+                                        } else {
+                                            Button("测速") {
+                                                Task { await probe(endpoint) }
+                                            }
+                                            .buttonStyle(.bordered)
+                                            .controlSize(.mini)
                                         }
-                                        .buttonStyle(.bordered)
-                                        .controlSize(.mini)
                                     }
-                                }
-                                Text(endpoint.baseURLString)
-                                    .font(.caption.monospaced())
-                                    .foregroundStyle(.secondary)
-                                if let result = probeResults[endpoint.id] {
-                                    Text(result.message)
-                                        .font(.caption)
-                                        .foregroundStyle(result.isReachable ? .green : .red)
+                                    Text(endpoint.baseURLString)
+                                        .font(.caption2.monospaced())
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                    if let result = res {
+                                        SimDeckStatusPill(
+                                            title: result.message,
+                                            color: result.isReachable ? .green : .red
+                                        )
+                                    }
                                 }
                             }
                             .padding(.vertical, 4)
@@ -83,6 +115,7 @@ struct GatewayView: View {
                     }
                 }
             }
+            .listStyle(.insetGrouped)
             .navigationTitle("网关")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {

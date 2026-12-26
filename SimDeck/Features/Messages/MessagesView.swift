@@ -82,7 +82,7 @@ struct MessagesView: View {
                                             .font(.title3)
                                     }
                                     VStack(alignment: .leading, spacing: 4) {
-                                        HStack {
+                                        HStack(spacing: 6) {
                                             Text(conv.peer)
                                                 .font(.headline)
                                                 .lineLimit(1)
@@ -91,31 +91,37 @@ struct MessagesView: View {
                                                 .font(.caption)
                                                 .foregroundStyle(.secondary)
                                         }
-                                        HStack(spacing: 6) {
-                                            if !lineBadge.isEmpty {
-                                                Text(lineBadge)
-                                                    .font(.caption2.weight(.medium))
-                                                    .foregroundStyle(.blue)
-                                                    .padding(.horizontal, 7)
-                                                    .padding(.vertical, 2)
-                                                    .background(Color.blue.opacity(0.10))
-                                                    .clipShape(Capsule())
-                                            }
+                                        if !lineBadge.isEmpty {
+                                            Text(lineBadge)
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.blue)
+                                                .lineLimit(1)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Color.blue.opacity(0.10))
+                                                .clipShape(Capsule())
+                                        }
+                                        HStack(alignment: .bottom, spacing: 8) {
+                                            Text(conv.latest.body)
+                                                .font(.subheadline)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(2)
                                             Spacer(minLength: 4)
                                             Button {
                                                 quickReplyText = ""
                                                 quickReplyConv = conv
                                             } label: {
-                                                Label("快捷回复", systemImage: "arrowshape.turn.up.left")
-                                                    .font(.caption2.weight(.medium))
+                                                Image(systemName: "arrowshape.turn.up.left.fill")
+                                                    .font(.caption)
+                                                    .foregroundStyle(isVoWiFiReady ? Color.accentColor : Color.secondary.opacity(0.5))
+                                                    .padding(7)
+                                                    .background(Color(.tertiarySystemFill))
+                                                    .clipShape(Circle())
                                             }
                                             .buttonStyle(.borderless)
                                             .disabled(!isVoWiFiReady)
+                                            .accessibilityLabel("快捷回复")
                                         }
-                                        Text(conv.latest.body)
-                                            .font(.subheadline)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(2)
                                     }
                                 }
                                 .padding(.vertical, 4)
@@ -292,6 +298,8 @@ private struct SMSThreadView: View {
                         }
                     }
                     .padding()
+                    .frame(maxWidth: 780)
+                    .frame(maxWidth: .infinity)
                 }
                 .onChange(of: threadMessages.count) { _, _ in
                     if let last = threadMessages.last {
@@ -301,6 +309,19 @@ private struct SMSThreadView: View {
             }
 
             Divider()
+            if voWiFiManager.imsRegistration == nil {
+                HStack(spacing: 6) {
+                    Image(systemName: "wifi.slash")
+                        .font(.caption2)
+                    Text("VoWiFi 未连接，请先在「读卡器」开启 Wi-Fi 通话后发送")
+                        .font(.caption2)
+                    Spacer()
+                }
+                .foregroundStyle(.orange)
+                .padding(.horizontal)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.10))
+            }
             HStack(spacing: 8) {
                 TextField("输入短信内容…", text: $replyText, axis: .vertical)
                     .textFieldStyle(.roundedBorder)

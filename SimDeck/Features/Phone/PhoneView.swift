@@ -7,10 +7,12 @@ struct PhoneView: View {
 
     @State private var dialedNumber: String = ""
     @State private var now: Date = Date()
-    @State private var showCallLogs: Bool = true
+    @State private var showCallLogs: Bool = false
     @State private var showInCallDTMF: Bool = false
     @State private var dtmfInput: String = ""
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
+    private let lightImpact = UIImpactFeedbackGenerator(style: .light)
+    private let mediumImpact = UIImpactFeedbackGenerator(style: .medium)
 
     private let keypadRows: [[(digit: String, letters: String)]] = [
         [("1", ""), ("2", "ABC"), ("3", "DEF")],
@@ -139,14 +141,19 @@ struct PhoneView: View {
 
     private var activeCallCard: some View {
         VStack(spacing: 16) {
-            VStack(spacing: 4) {
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(voWiFiManager.callState.isActive ? Color.green : Color.secondary)
+                        .frame(width: 8, height: 8)
+                    Text(activeCallSubtitle)
+                        .font(.subheadline.weight(.medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                }
                 Text(voWiFiManager.callState.remoteNumber)
                     .font(.title2.weight(.semibold).monospacedDigit())
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
-                Text(activeCallSubtitle)
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
             }
 
             HStack(spacing: 16) {
@@ -193,7 +200,7 @@ struct PhoneView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(SimDeckPressButtonStyle())
             }
 
             if showInCallDTMF {
@@ -209,6 +216,7 @@ struct PhoneView: View {
                         HStack(spacing: 14) {
                             ForEach(keypadRows[rowIdx], id: \.digit) { key in
                                 Button {
+                                    lightImpact.impactOccurred()
                                     if let ch = key.digit.first {
                                         dtmfInput.append(ch)
                                         voWiFiManager.sendDTMF(ch)
@@ -220,7 +228,7 @@ struct PhoneView: View {
                                         .background(Color(.tertiarySystemFill))
                                         .clipShape(Circle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(SimDeckPressButtonStyle(scale: 0.90))
                             }
                         }
                     }
@@ -230,7 +238,7 @@ struct PhoneView: View {
         }
         .frame(maxWidth: .infinity)
         .padding(20)
-        .simDeckCard(borderColor: Color.accentColor.opacity(0.3), borderWidth: 1)
+        .simDeckCard(borderColor: Color.green.opacity(0.35), borderWidth: 1.2)
     }
 
     private var activeCallSubtitle: String {
@@ -304,6 +312,7 @@ struct PhoneView: View {
                     HStack(spacing: 18) {
                         ForEach(keypadRows[rowIdx], id: \.digit) { key in
                             Button {
+                                lightImpact.impactOccurred()
                                 dialedNumber.append(key.digit)
                             } label: {
                                 VStack(spacing: 1) {
@@ -319,10 +328,11 @@ struct PhoneView: View {
                                 .background(Color(.tertiarySystemFill))
                                 .clipShape(Circle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(SimDeckPressButtonStyle(scale: 0.90))
                             .simultaneousGesture(
                                 LongPressGesture(minimumDuration: 0.45).onEnded { _ in
                                     if key.digit == "0" {
+                                        mediumImpact.impactOccurred()
                                         if dialedNumber.hasSuffix("0") {
                                             dialedNumber.removeLast()
                                         }
@@ -336,6 +346,7 @@ struct PhoneView: View {
             }
 
             Button {
+                mediumImpact.impactOccurred()
                 let target = dialedNumber
                 Task { await voWiFiManager.makeCall(to: target) }
             } label: {
@@ -347,8 +358,9 @@ struct PhoneView: View {
                             .font(.title2)
                             .foregroundStyle(canDial ? .white : .secondary)
                     )
+                    .shadow(color: canDial ? Color.green.opacity(0.32) : .clear, radius: 10, x: 0, y: 4)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(SimDeckPressButtonStyle(scale: 0.92))
             .disabled(!canDial)
             .padding(.top, 4)
         }
