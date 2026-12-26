@@ -347,6 +347,10 @@ final class USBSmartCardReaderManager: ObservableObject {
 
     func deleteProfile(_ profile: EUICCProfile) async {
         guard let slotName = connectedSlotName, !isBusy else { return }
+        if profile.isEnabled {
+            lastError = "无法删除正在启用的 eSIM（\(profile.displayTitle)），请先关闭该号码及 Wi-Fi 通话后再删除"
+            return
+        }
         isBusy = true
         lastError = nil
         statusMessage = "正在删除 \(profile.displayTitle)…"
@@ -365,7 +369,15 @@ final class USBSmartCardReaderManager: ObservableObject {
                 let nodes = BERTLV.parse(resp)
                 let resultCode = nodes.first(where: { $0.tag == 0xBF33 })?.first(tag: 0x80)?.value.first
                 if let code = resultCode, code != 0 {
-                    throw EUICCError.es10Error("删除失败，状态码 \(code)")
+                    let msg: String
+                    switch code {
+                    case 1: msg = "未找到对应 ICCID (rc=1)"
+                    case 2: msg = "该 Profile 仍处于启用状态，请先停用后再删除 (rc=2)"
+                    case 3: msg = "运营商策略不允许删除该 Profile (rc=3)"
+                    case 127: msg = "eUICC 内部错误 (rc=127)"
+                    default: msg = "状态码 \(code)"
+                    }
+                    throw EUICCError.es10Error("删除失败：\(msg)")
                 }
             }
             isBusy = false
