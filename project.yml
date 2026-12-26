@@ -13,8 +13,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "0.14.0"
-    CURRENT_PROJECT_VERSION: "68"
+    MARKETING_VERSION: "0.15.0"
+    CURRENT_PROJECT_VERSION: "69"
 
 targets:
   SimDeck:
@@ -48,6 +48,9 @@ targets:
         NSBluetoothAlwaysUsageDescription: "SimDeck uses Bluetooth to connect to compatible eSIM readers and manage eSIM profiles."
         NSCameraUsageDescription: "SimDeck uses the camera when you scan eSIM activation codes or gateway pairing QR codes."
         NSLocalNetworkUsageDescription: "SimDeck connects to card reader gateways and cellular modules on your local network."
+        NSMicrophoneUsageDescription: "SimDeck uses the microphone for Wi-Fi Calling voice calls (SIP INVITE + RTP)."
+        UIBackgroundModes:
+          - audio
         NSBonjourServices:
           - _http._tcp
           - _simdeck._tcp

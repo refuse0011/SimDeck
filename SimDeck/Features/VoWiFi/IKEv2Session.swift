@@ -508,6 +508,15 @@ final class IKEv2Session {
         }
     }
 
+    /// Low-overhead, non-logging ESP sender for real-time RTP media frames (50 pkt/s).
+    func sendESPDatagramQuiet(tunnel: UserspaceESPTunnel, ipPacket: Data, nextHeader: UInt8) {
+        guard let conn = self.connection,
+              let espOut = try? tunnel.encapsulate(ipPacket: ipPacket, nextHeader: nextHeader) else {
+            return
+        }
+        conn.send(content: espOut, completion: .contentProcessed { _ in })
+    }
+
     private func ensureESPPump(conn: NWConnection) {
         espLock.lock()
         let already = espPumpStarted

@@ -1,4 +1,5 @@
 import Foundation
+import AVFoundation
 
 @MainActor
 final class VoWiFiManager: ObservableObject {
@@ -28,11 +29,25 @@ final class VoWiFiManager: ObservableObject {
 
     let smsStore = SMSStore()
     @Published private(set) var currentPhoneNumber: String = ""
+    @Published private(set) var callState: VoWiFiCallState = .idle
+    @Published private(set) var isCallMuted: Bool = false
+    @Published private(set) var isCallSpeaker: Bool = false
+    @Published private(set) var callHistory: [VoWiFiCallRecord] = []
+
     private var activeSession: IKEv2Session?
     private var activeIMSClient: IMSClient?
     private var keepaliveTask: Task<Void, Never>?
     private var handshakeTask: Task<Void, Never>?
     private var currentPLMN: String = ""
+    private var pendingCallNumber: String = ""
+    private var pendingCallDirection: VoWiFiCallRecord.Direction = .outgoing
+    private var pendingCallStartDate: Date?
+    private var callEndedResetTask: Task<Void, Never>?
+    private let callHistoryKey = "simdeck.call_history.v1"
+
+    init() {
+        loadCallHistory()
+    }
 
     func toggle(
         enabled: Bool,
@@ -240,7 +255,12 @@ final class VoWiFiManager: ObservableObject {
                     log: log
                 )
                 do {
+                    guard !Task.isCancelled && self.isEnabled else { return }
                     let reg = try await ims.register()
+                    guard !Task.isCancelled && self.isEnabled else {
+                        ims.stopIncomingListener()
+                        return
+                    }
                     self.imsRegistration = reg
                     self.activeIMSClient = ims
                     self.currentPLMN = identity.plmn
@@ -251,7 +271,12 @@ final class VoWiFiManager: ObservableObject {
                     self.statusSummary = "✅ IMS 已注册就绪！\(innerDisplay)\(uriPart)"
                     log("🎉 VoWiFi 已就绪！IMS 注册成功 (\(reg.pcscfIP))\(uriPart)")
 
-                    // Start SMS over IP listener & best-effort SUBSCRIBE reg
+                    // Start SMS over IP + Voice Call listener & best-effort SUBSCRIBE reg
+                    ims.setCallStateHandler { [weak self] newState in
+                        Task { @MainActor [weak self] in
+                            self?.handleCallStateUpdate(newState)
+                        }
+                    }
                     ims.startIncomingListener { [weak self] sender, text in
                         Task { @MainActor [weak self] in
                             guard let self else { return }
@@ -293,6 +318,7 @@ final class VoWiFiManager: ObservableObject {
                         }
                     }
                 } catch {
+                    if Task.isCancelled || !self.isEnabled { return }
                     self.failedStage = .ims
                     self.activeStage = nil
                     self.statusSummary = "ESP 隧道已通，但 IMS 注册失败：\(error.localizedDescription)"
@@ -351,7 +377,161 @@ final class VoWiFiManager: ObservableObject {
         }
     }
 
+    // MARK: - VoWiFi Voice Calling (SIP INVITE + RTP)
+
+    func makeCall(to number: String) async {
+        let clean = number.trimmingCharacters(in: .whitespacesAndNewlines)
+            .filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
+        guard !clean.isEmpty else { return }
+        guard let ims = activeIMSClient, isEnabled else {
+            callState = .ended("请先开启 Wi-Fi 通话")
+            scheduleCallIdleReset()
+            return
+        }
+
+        _ = await ensureMicrophonePermission()
+        callEndedResetTask?.cancel()
+        pendingCallNumber = clean
+        pendingCallDirection = .outgoing
+        pendingCallStartDate = nil
+        isCallMuted = false
+        isCallSpeaker = false
+        do {
+            try await ims.makeCall(to: clean)
+        } catch {
+            callState = .ended("呼叫失败：\(error.localizedDescription)")
+            scheduleCallIdleReset()
+        }
+    }
+
+    func answerCall() async {
+        guard let ims = activeIMSClient else { return }
+        _ = await ensureMicrophonePermission()
+        do {
+            try await ims.answerIncomingCall()
+        } catch {
+            callState = .ended("接听失败：\(error.localizedDescription)")
+            scheduleCallIdleReset()
+        }
+    }
+
+    func hangupCall() async {
+        guard let ims = activeIMSClient else {
+            callState = .idle
+            return
+        }
+        await ims.hangupCall()
+    }
+
+    func toggleMute() {
+        isCallMuted.toggle()
+        activeIMSClient?.setCallMuted(isCallMuted)
+    }
+
+    func toggleSpeaker() {
+        isCallSpeaker.toggle()
+        activeIMSClient?.setCallSpeaker(isCallSpeaker)
+    }
+
+    func clearCallHistory() {
+        callHistory = []
+        UserDefaults.standard.removeObject(forKey: callHistoryKey)
+    }
+
+    private func handleCallStateUpdate(_ newState: VoWiFiCallState) {
+        callEndedResetTask?.cancel()
+        switch newState {
+        case .incoming(let number):
+            pendingCallNumber = number
+            pendingCallDirection = .incoming
+            pendingCallStartDate = nil
+            isCallMuted = false
+            isCallSpeaker = false
+        case .connected(_, let start):
+            pendingCallStartDate = start
+        case .ended:
+            if !pendingCallNumber.isEmpty {
+                let dur = pendingCallStartDate.map { max(0, Int(Date().timeIntervalSince($0))) } ?? 0
+                let dir: VoWiFiCallRecord.Direction = (pendingCallDirection == .incoming && dur == 0) ? .missed : pendingCallDirection
+                appendCallRecord(VoWiFiCallRecord(
+                    number: pendingCallNumber,
+                    direction: dir,
+                    durationSeconds: dur,
+                    localLine: currentPhoneNumber
+                ))
+            }
+            pendingCallNumber = ""
+            pendingCallStartDate = nil
+            isCallMuted = false
+            isCallSpeaker = false
+            if isEnabled && enableBackgroundKeepAlive {
+                BackgroundKeepAlive.shared.start()
+            }
+            scheduleCallIdleReset()
+        default:
+            break
+        }
+        callState = newState
+    }
+
+    private func scheduleCallIdleReset() {
+        callEndedResetTask?.cancel()
+        callEndedResetTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if case .ended = self?.callState {
+                    self?.callState = .idle
+                }
+            }
+        }
+    }
+
+    private func appendCallRecord(_ record: VoWiFiCallRecord) {
+        callHistory.insert(record, at: 0)
+        if callHistory.count > 100 {
+            callHistory = Array(callHistory.prefix(100))
+        }
+        if let data = try? JSONEncoder().encode(callHistory) {
+            UserDefaults.standard.set(data, forKey: callHistoryKey)
+        }
+    }
+
+    private func loadCallHistory() {
+        guard let data = UserDefaults.standard.data(forKey: callHistoryKey),
+              let decoded = try? JSONDecoder().decode([VoWiFiCallRecord].self, from: data) else {
+            return
+        }
+        callHistory = decoded
+    }
+
+    private func ensureMicrophonePermission() async -> Bool {
+        if #available(iOS 17.0, *) {
+            switch AVAudioApplication.shared.recordPermission {
+            case .granted:
+                return true
+            case .denied:
+                return false
+            case .undetermined:
+                return await withCheckedContinuation { cont in
+                    AVAudioApplication.requestRecordPermission { granted in
+                        cont.resume(returning: granted)
+                    }
+                }
+            @unknown default:
+                return false
+            }
+        }
+        return true
+    }
+
     private func handleUnexpectedDisconnect(reason: String) {
+        callEndedResetTask?.cancel()
+        callState = .idle
+        pendingCallNumber = ""
+        pendingCallStartDate = nil
+        isCallMuted = false
+        isCallSpeaker = false
         keepaliveTask?.cancel()
         keepaliveTask = nil
         activeIMSClient?.stopIncomingListener()
@@ -360,6 +540,7 @@ final class VoWiFiManager: ObservableObject {
         activeSession = nil
         espTunnel = nil
         imsRegistration = nil
+        completedStageIndex = -1
         isEnabled = false
         isRunning = false
         activeStage = nil
@@ -370,6 +551,12 @@ final class VoWiFiManager: ObservableObject {
     }
 
     func stop() {
+        callEndedResetTask?.cancel()
+        callState = .idle
+        pendingCallNumber = ""
+        pendingCallStartDate = nil
+        isCallMuted = false
+        isCallSpeaker = false
         keepaliveTask?.cancel()
         keepaliveTask = nil
         BackgroundKeepAlive.shared.stop()
@@ -386,6 +573,7 @@ final class VoWiFiManager: ObservableObject {
         currentPLMN = ""
         isEnabled = false
         isRunning = false
+        completedStageIndex = -1
         activeStage = nil
         failedStage = nil
         statusSummary = "已停止"

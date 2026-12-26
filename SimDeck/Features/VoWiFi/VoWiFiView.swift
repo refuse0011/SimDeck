@@ -122,7 +122,10 @@ struct VoWiFiView: View {
                         .foregroundStyle(.green)
                     Label("阶段 3：用户态 IPsec ESP 隧道（免 VPN 权限）", systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green)
-                    Label("阶段 4：ESP 内 SIP REGISTER 与 SMS over IP 收发", systemImage: "message")
+                    Label("阶段 4：ESP 内 SIP REGISTER 与 SMS over IP 收发", systemImage: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                    Label("阶段 5：Wi-Fi Calling 语音通话 (SIP INVITE + RTP)", systemImage: "phone.fill")
+                        .foregroundStyle(Color.accentColor)
                 }
             }
             .navigationTitle("VoWiFi")

@@ -395,6 +395,9 @@ struct ReaderView: View {
                     }
                 }
             }
+            .animation(.easeInOut(duration: 0.2), value: voWiFiManager.completedStageIndex)
+            .animation(.easeInOut(duration: 0.2), value: voWiFiManager.activeStage)
+            .animation(.easeInOut(duration: 0.2), value: voWiFiManager.failedStage)
 
             if voWiFiManager.statusSummary != "未启动" {
                 Text(voWiFiManager.statusSummary)

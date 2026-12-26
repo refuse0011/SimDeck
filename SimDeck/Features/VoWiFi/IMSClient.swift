@@ -145,8 +145,30 @@ final class IMSClient: @unchecked Sendable {
     private var activeSecurityVerify: String?
     private var rpMsgRef: UInt8 = 0
     private var onIncomingSMS: (@Sendable (String, String) -> Void)?
+    private var onCallStateChanged: (@Sendable (VoWiFiCallState) -> Void)?
     private var ipv6FragBuffers: [UInt32: (nextHeader: UInt8, parts: [Int: Data], totalLen: Int?)] = [:]
     private var recentSMSFingerprints: [String: Date] = [:]
+
+    // Active VoWiFi voice call state (SIP INVITE + SDP + G.711 RTP)
+    private let callLock = NSLock()
+    private let rtpEngine = G711RTPEngine()
+    private var activeCallID: String?
+    private var activeCallFromTag: String = ""
+    private var activeCallToTag: String?
+    private var activeCallFromHeader: String = ""
+    private var activeCallToHeader: String = ""
+    private var activeCallRemoteTarget: String = ""
+    private var activeCallRemoteIP: String = ""
+    private var activeCallRemoteRTPPort: UInt16 = 0
+    private var activeCallPayloadType: UInt8 = 0
+    private var activeCallLocalRTPPort: UInt16 = 0
+    private var activeCallCSeq: Int = 1
+    private var activeCallBranch: String = ""
+    private var activeCallNumber: String = ""
+    private var activeCallConnected: Bool = false
+    private var activeCallIsIncoming: Bool = false
+    private var activeCallRecordRoute: String?
+    private var activeIncomingInviteHeaders: [String: String]?
 
     init(
         session: IKEv2Session,
@@ -741,7 +763,388 @@ final class IMSClient: @unchecked Sendable {
 
     func stopIncomingListener() {
         self.onIncomingSMS = nil
+        self.onCallStateChanged = nil
+        clearCallState()
         session.setIncomingESPHandler(nil)
+    }
+
+    private func withCallLock<T>(_ body: () -> T) -> T {
+        callLock.lock()
+        defer { callLock.unlock() }
+        return body()
+    }
+
+    func setCallStateHandler(_ handler: (@Sendable (VoWiFiCallState) -> Void)?) {
+        withCallLock {
+            onCallStateChanged = handler
+        }
+    }
+
+    func setCallMuted(_ muted: Bool) {
+        rtpEngine.setMuted(muted)
+    }
+
+    func setCallSpeaker(_ enabled: Bool) {
+        rtpEngine.setSpeaker(enabled)
+    }
+
+    /// Initiates an outgoing VoWiFi voice call (SIP INVITE + SDP G.711 PCMU/PCMA).
+    func makeCall(to destination: String) async throws {
+        guard !activePCSCFIP.isEmpty else {
+            throw IMSClientError.missingConfig("IMS 尚未注册就绪")
+        }
+        let cleanDest = destination.trimmingCharacters(in: .whitespacesAndNewlines)
+            .filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
+        guard !cleanDest.isEmpty else {
+            throw IMSClientError.missingConfig("请输入有效的拨号号码")
+        }
+
+        let newCallID = UUID().uuidString.lowercased()
+        let newFromTag = String(UUID().uuidString.prefix(8)).lowercased()
+        let newBranch = "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
+        let rtpPort = UInt16(Int.random(in: 16384...32760) & ~1)
+        let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
+        let viaPort = activeGm != nil ? clientPortS : localPort
+        let prefURI = preferredSMSIdentityURI()
+        let reqURI = "sip:\(cleanDest)@\(activeHomeDomain);user=phone"
+        let fromHeader = "<\(prefURI)>;tag=\(newFromTag)"
+        let toHeader = "<\(reqURI)>"
+
+        let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: rtpPort, payloadTypes: [0, 8])
+        let sdpData = Data(sdp.utf8)
+
+        var lines = [
+            "INVITE \(reqURI) SIP/2.0",
+            "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(newBranch);rport",
+            "Max-Forwards: 70",
+            "From: \(fromHeader)",
+            "To: \(toHeader)",
+            "Call-ID: \(newCallID)",
+            "CSeq: 1 INVITE",
+            "Contact: <sip:\(identity.imsi)@\(hostToken):\(viaPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"",
+            "Accept-Contact: *;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"",
+            "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, NOTIFY",
+            "P-Preferred-Identity: <\(prefURI)>",
+            "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
+            "Content-Type: application/sdp",
+            "Content-Length: \(sdpData.count)"
+        ]
+        if let sr = activeServiceRoute, !sr.isEmpty {
+            lines.append("Route: \(sr)")
+        }
+        if let sv = activeSecurityVerify, !sv.isEmpty {
+            lines.append("Require: sec-agree")
+            lines.append("Proxy-Require: sec-agree")
+            lines.append("Security-Verify: \(sv)")
+        }
+        lines.append("")
+        lines.append("")
+        var packet = Data(lines.joined(separator: "\r\n").utf8)
+        packet.append(sdpData)
+
+        let cb: (@Sendable (VoWiFiCallState) -> Void)? = withCallLock {
+            activeCallID = newCallID
+            activeCallFromTag = newFromTag
+            activeCallToTag = nil
+            activeCallFromHeader = fromHeader
+            activeCallToHeader = toHeader
+            activeCallRemoteTarget = reqURI
+            activeCallRemoteIP = ""
+            activeCallRemoteRTPPort = 0
+            activeCallPayloadType = 0
+            activeCallLocalRTPPort = rtpPort
+            activeCallCSeq = 1
+            activeCallBranch = newBranch
+            activeCallNumber = cleanDest
+            activeCallConnected = false
+            activeCallIsIncoming = false
+            activeCallRecordRoute = nil
+            activeIncomingInviteHeaders = nil
+            return onCallStateChanged
+        }
+
+        log("📞 发起呼叫 \(cleanDest) (RTP 本地端口 \(rtpPort), SDP \(sdpData.count)B)")
+        cb?(.calling(cleanDest))
+        do {
+            try await sendSIPDatagram(packet, label: "SIP INVITE")
+        } catch {
+            clearCallState()
+            cb?(.ended("呼叫发送失败"))
+            throw error
+        }
+    }
+
+    /// Answers a pending incoming SIP INVITE with 200 OK + SDP and starts bidirectional RTP.
+    func answerIncomingCall() async throws {
+        guard let snap = withCallLock({ () -> (headers: [String: String], callID: String, localRTP: UInt16, pt: UInt8, remoteIP: String, remotePort: UInt16, toTag: String, number: String, cb: (@Sendable (VoWiFiCallState) -> Void)?)? in
+            guard let headers = activeIncomingInviteHeaders,
+                  let callIDVal = activeCallID,
+                  !activeCallConnected else {
+                return nil
+            }
+            let toTag = activeCallToTag ?? String(UUID().uuidString.prefix(8)).lowercased()
+            activeCallToTag = toTag
+            activeCallConnected = true
+            return (headers, callIDVal, activeCallLocalRTPPort, activeCallPayloadType, activeCallRemoteIP, activeCallRemoteRTPPort, toTag, activeCallNumber, onCallStateChanged)
+        }) else {
+            throw IMSClientError.missingConfig("当前无待接听来电")
+        }
+        let headers = snap.headers
+        let callIDVal = snap.callID
+        let localRTP = snap.localRTP
+        let pt = snap.pt
+        let remoteIP = snap.remoteIP
+        let remotePort = snap.remotePort
+        let toTag = snap.toTag
+        let number = snap.number
+        let cb = snap.cb
+
+        let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
+        let viaPort = activeGm != nil ? clientPortS : localPort
+        let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: localRTP, payloadTypes: [Int(pt)])
+        let sdpData = Data(sdp.utf8)
+
+        var toHdr = headers["to"] ?? "<\(activeIMPU)>"
+        if !toHdr.lowercased().contains("tag=") {
+            toHdr += ";tag=\(toTag)"
+        }
+
+        var lines = ["SIP/2.0 200 OK"]
+        for key in ["via", "record-route", "from"] {
+            if let val = headers[key] {
+                let title = key.split(separator: "-").map { $0.capitalized }.joined(separator: "-")
+                lines.append("\(title): \(val)")
+            }
+        }
+        lines.append("To: \(toHdr)")
+        lines.append("Call-ID: \(callIDVal)")
+        if let cs = headers["cseq"] {
+            lines.append("CSeq: \(cs)")
+        }
+        lines.append("Contact: <sip:\(identity.imsi)@\(hostToken):\(viaPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"")
+        lines.append("Content-Type: application/sdp")
+        lines.append("Content-Length: \(sdpData.count)")
+        lines.append("")
+        lines.append("")
+        var packet = Data(lines.joined(separator: "\r\n").utf8)
+        packet.append(sdpData)
+
+        try await sendSIPDatagram(packet, label: "SIP 200 OK (INVITE)")
+        log("✅ 已接听来电 \(number)，启动 RTP 音频 (\(remoteIP):\(remotePort), PT=\(pt))")
+        startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, payloadType: pt)
+        cb?(.connected(number, Date()))
+    }
+
+    /// Rejects an incoming call, cancels an outgoing call, or terminates a connected call with BYE.
+    func hangupCall() async {
+        guard let snap = withCallLock({ () -> (callID: String, connected: Bool, isIncoming: Bool, incomingHeaders: [String: String]?, remoteTarget: String, fromHdr: String, toHdr: String, branch: String, origCSeq: Int, nextCSeq: Int, recRoute: String?, cb: (@Sendable (VoWiFiCallState) -> Void)?)? in
+            guard let callIDVal = activeCallID else { return nil }
+            var toHdr = activeCallToHeader
+            if let t = activeCallToTag, !toHdr.lowercased().contains("tag=") {
+                toHdr += ";tag=\(t)"
+            }
+            let origCSeq = activeCallCSeq
+            let nextCSeq = origCSeq + 1
+            activeCallCSeq = nextCSeq
+            return (callIDVal, activeCallConnected, activeCallIsIncoming, activeIncomingInviteHeaders, activeCallRemoteTarget, activeCallFromHeader, toHdr, activeCallBranch, origCSeq, nextCSeq, activeCallRecordRoute, onCallStateChanged)
+        }) else {
+            return
+        }
+        let callIDVal = snap.callID
+        let connected = snap.connected
+        let isIncoming = snap.isIncoming
+        let incomingHeaders = snap.incomingHeaders
+        let remoteTarget = snap.remoteTarget
+        let fromHdr = snap.fromHdr
+        let toHdr = snap.toHdr
+        let branch = snap.branch
+        let origCSeq = snap.origCSeq
+        let nextCSeq = snap.nextCSeq
+        let recRoute = snap.recRoute
+        let cb = snap.cb
+
+        let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
+        let viaPort = activeGm != nil ? clientPortS : localPort
+
+        if isIncoming && !connected, let incomingHeaders {
+            var lines = ["SIP/2.0 486 Busy Here"]
+            for key in ["via", "from", "call-id", "cseq"] {
+                if let val = incomingHeaders[key] {
+                    let title = key.split(separator: "-").map { $0.capitalized }.joined(separator: "-")
+                    lines.append("\(title): \(val)")
+                }
+            }
+            lines.append("To: \(toHdr)")
+            lines.append("Content-Length: 0")
+            lines.append("")
+            lines.append("")
+            try? await sendSIPDatagram(Data(lines.joined(separator: "\r\n").utf8), label: "SIP 486 Busy Here")
+            log("📵 已拒接来电")
+        } else if connected {
+            var lines = [
+                "BYE \(remoteTarget) SIP/2.0",
+                "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=z9hG4bK-\(UUID().uuidString.prefix(8).lowercased());rport",
+                "Max-Forwards: 70",
+                "From: \(isIncoming ? toHdr : fromHdr)",
+                "To: \(isIncoming ? fromHdr : toHdr)",
+                "Call-ID: \(callIDVal)",
+                "CSeq: \(nextCSeq) BYE"
+            ]
+            if let rr = recRoute ?? activeServiceRoute, !rr.isEmpty {
+                lines.append("Route: \(rr)")
+            }
+            if let sv = activeSecurityVerify, !sv.isEmpty {
+                lines.append("Require: sec-agree")
+                lines.append("Proxy-Require: sec-agree")
+                lines.append("Security-Verify: \(sv)")
+            }
+            lines.append("Content-Length: 0")
+            lines.append("")
+            lines.append("")
+            try? await sendSIPDatagram(Data(lines.joined(separator: "\r\n").utf8), label: "SIP BYE")
+            log("📞 已发送 BYE 挂断通话")
+        } else {
+            var lines = [
+                "CANCEL \(remoteTarget) SIP/2.0",
+                "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(branch);rport",
+                "Max-Forwards: 70",
+                "From: \(fromHdr)",
+                "To: \(toHdr)",
+                "Call-ID: \(callIDVal)",
+                "CSeq: \(origCSeq) CANCEL"
+            ]
+            if let sr = activeServiceRoute, !sr.isEmpty {
+                lines.append("Route: \(sr)")
+            }
+            if let sv = activeSecurityVerify, !sv.isEmpty {
+                lines.append("Require: sec-agree")
+                lines.append("Proxy-Require: sec-agree")
+                lines.append("Security-Verify: \(sv)")
+            }
+            lines.append("Content-Length: 0")
+            lines.append("")
+            lines.append("")
+            try? await sendSIPDatagram(Data(lines.joined(separator: "\r\n").utf8), label: "SIP CANCEL")
+            log("📞 已发送 CANCEL 取消呼叫")
+        }
+
+        clearCallState()
+        cb?(.ended("已挂断"))
+    }
+
+    private func clearCallState() {
+        rtpEngine.stop()
+        callLock.lock()
+        activeCallID = nil
+        activeCallFromTag = ""
+        activeCallToTag = nil
+        activeCallFromHeader = ""
+        activeCallToHeader = ""
+        activeCallRemoteTarget = ""
+        activeCallRemoteIP = ""
+        activeCallRemoteRTPPort = 0
+        activeCallLocalRTPPort = 0
+        activeCallConnected = false
+        activeCallIsIncoming = false
+        activeCallRecordRoute = nil
+        activeIncomingInviteHeaders = nil
+        callLock.unlock()
+    }
+
+    private func startRTPMedia(remoteIP: String, remotePort: UInt16, payloadType: UInt8) {
+        guard !remoteIP.isEmpty, remotePort > 0 else {
+            log("⚠️ SDP 缺少远端 RTP 地址，跳过音频启动")
+            return
+        }
+        callLock.lock()
+        let localRTP = activeCallLocalRTPPort
+        let localIP = activeLocalIP
+        let useIPv6 = activeUseIPv6
+        callLock.unlock()
+
+        rtpEngine.start(payloadType: payloadType) { [weak self] rtpPacket in
+            guard let self else { return }
+            self.sendRTPPacket(rtpPacket, localIP: localIP, localPort: localRTP, remoteIP: remoteIP, remotePort: remotePort, useIPv6: useIPv6)
+        }
+    }
+
+    private func sendRTPPacket(_ rtpData: Data, localIP: String, localPort: UInt16, remoteIP: String, remotePort: UInt16, useIPv6: Bool) {
+        if useIPv6 {
+            guard let udp = IPv6UDPPacket.buildUDP(srcIP: localIP, srcPort: localPort, dstIP: remoteIP, dstPort: remotePort, payload: rtpData),
+                  let pkt = IPv6UDPPacket.buildPacket(srcIP: localIP, dstIP: remoteIP, nextHeader: 17, payload: udp) else {
+                return
+            }
+            session.sendESPDatagramQuiet(tunnel: tunnel, ipPacket: pkt, nextHeader: 41)
+        } else {
+            guard let pkt = IPv4UDPPacket.build(srcIP: localIP, srcPort: localPort, dstIP: remoteIP, dstPort: remotePort, payload: rtpData) else {
+                return
+            }
+            session.sendESPDatagramQuiet(tunnel: tunnel, ipPacket: pkt, nextHeader: 4)
+        }
+    }
+
+    private func buildSDP(localIP: String, useIPv6: Bool, rtpPort: UInt16, payloadTypes: [Int]) -> String {
+        let addrType = useIPv6 ? "IP6" : "IP4"
+        let pts = payloadTypes.map { String($0) } + ["101"]
+        var lines = [
+            "v=0",
+            "o=- \(UInt32.random(in: 10000...999999)) 1 IN \(addrType) \(localIP)",
+            "s=SimDeck VoWiFi",
+            "c=IN \(addrType) \(localIP)",
+            "t=0 0",
+            "m=audio \(rtpPort) RTP/AVP \(pts.joined(separator: " "))"
+        ]
+        if payloadTypes.contains(0) {
+            lines.append("a=rtpmap:0 PCMU/8000")
+        }
+        if payloadTypes.contains(8) {
+            lines.append("a=rtpmap:8 PCMA/8000")
+        }
+        lines.append("a=rtpmap:101 telephone-event/8000")
+        lines.append("a=fmtp:101 0-16")
+        lines.append("a=ptime:20")
+        lines.append("a=sendrecv")
+        lines.append("")
+        return lines.joined(separator: "\r\n")
+    }
+
+    private func parseSDP(_ sdp: String) -> (ip: String, port: UInt16, payloadType: UInt8)? {
+        var sessionIP: String?
+        var mediaIP: String?
+        var audioPort: UInt16 = 0
+        var chosenPT: UInt8 = 0
+        var inAudio = false
+
+        for rawLine in sdp.components(separatedBy: CharacterSet.newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.hasPrefix("c=IN IP4 ") || line.hasPrefix("c=IN IP6 ") {
+                let parts = line.split(separator: " ")
+                if parts.count >= 3 {
+                    let addr = String(parts[2])
+                    if inAudio { mediaIP = addr } else { sessionIP = addr }
+                }
+            } else if line.hasPrefix("m=") {
+                if line.hasPrefix("m=audio ") {
+                    inAudio = true
+                    let parts = line.split(separator: " ")
+                    if parts.count >= 4, let p = UInt16(parts[1]) {
+                        audioPort = p
+                        let offered = parts[3...].compactMap { UInt8($0) }
+                        if offered.contains(0) {
+                            chosenPT = 0
+                        } else if offered.contains(8) {
+                            chosenPT = 8
+                        } else if let first = offered.first {
+                            chosenPT = first
+                        }
+                    }
+                } else {
+                    inAudio = false
+                }
+            }
+        }
+        guard let ip = mediaIP ?? sessionIP, audioPort > 0 else { return nil }
+        return (ip, audioPort, chosenPT)
     }
 
     /// Sends an SMS over IP (3GPP TS 24.011 RP-DATA wrapping TS 23.040 SMS-SUBMIT).
@@ -930,6 +1333,10 @@ final class IMSClient: @unchecked Sendable {
             log("   [IMS RX] ESP 解封失败 (\(espIn.count)B)")
             return
         }
+        callLock.lock()
+        let localRTP = activeCallLocalRTPPort
+        callLock.unlock()
+
         let innerIP = decapped.payload
         let rawSIP: Data?
         if activeUseIPv6, let parsed6 = IPv6UDPPacket.parsePacket(innerIP) {
@@ -937,6 +1344,11 @@ final class IMSClient: @unchecked Sendable {
             if p6.nextHeader == 50, let gm = activeGm, let innerUDP = try? gm.unwrapESP(espPacket: p6.payload), innerUDP.count > 8 {
                 rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
             } else if p6.nextHeader == 17, p6.payload.count > 8 {
+                let dstP = (UInt16(p6.payload[2]) << 8) | UInt16(p6.payload[3])
+                if localRTP != 0 && dstP == localRTP {
+                    rtpEngine.playInboundRTP(p6.payload.subdata(in: 8..<p6.payload.count))
+                    return
+                }
                 rawSIP = p6.payload.subdata(in: 8..<p6.payload.count)
             } else {
                 log("   [IMS RX] 未处理的 IPv6 nextHeader=\(p6.nextHeader) (\(p6.payload.count)B)")
@@ -946,6 +1358,10 @@ final class IMSClient: @unchecked Sendable {
                   let innerUDP = try? gm.unwrapESP(espPacket: raw.payload), innerUDP.count > 8 {
             rawSIP = innerUDP.subdata(in: 8..<innerUDP.count)
         } else if let udp = IPv4UDPPacket.parse(innerIP) {
+            if localRTP != 0 && udp.dstPort == localRTP {
+                rtpEngine.playInboundRTP(udp.payload)
+                return
+            }
             rawSIP = udp.payload
         } else {
             log("   [IMS RX] 未识别的内层包 (\(innerIP.count)B, nh=\(decapped.nextHeader))")
@@ -962,6 +1378,21 @@ final class IMSClient: @unchecked Sendable {
         let lines = headerText.components(separatedBy: "\r\n")
         guard let firstLine = lines.first else { return }
 
+        var headers: [String: String] = [:]
+        var lastHeaderKey: String?
+        for line in lines.dropFirst() {
+            if (line.hasPrefix(" ") || line.hasPrefix("\t")), let k = lastHeaderKey {
+                headers[k] = (headers[k] ?? "") + " " + line.trimmingCharacters(in: .whitespaces)
+                continue
+            }
+            if let colon = line.firstIndex(of: ":") {
+                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                headers[k] = v
+                lastHeaderKey = k
+            }
+        }
+
         if firstLine.hasPrefix("SIP/2.0 ") {
             let parts = firstLine.split(separator: " ", maxSplits: 2)
             let code = parts.count >= 2 ? (Int(parts[1]) ?? 0) : 0
@@ -973,16 +1404,54 @@ final class IMSClient: @unchecked Sendable {
                     log("   [IMS 详情] \(preview)")
                 }
             }
+            handleCallSIPResponse(code: code, reason: reason, headers: headers, bodyData: bodyData)
             return
         }
 
-        var headers: [String: String] = [:]
-        for line in lines.dropFirst() {
-            if let colon = line.firstIndex(of: ":") {
-                let k = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                let v = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                headers[k] = v
+        if firstLine.hasPrefix("OPTIONS ") {
+            sendSimple200OK(headers: headers)
+            return
+        }
+
+        if firstLine.hasPrefix("INVITE ") {
+            handleIncomingInvite(headers: headers, bodyData: bodyData)
+            return
+        }
+
+        if firstLine.hasPrefix("ACK ") {
+            return
+        }
+
+        if firstLine.hasPrefix("BYE ") {
+            sendSimple200OK(headers: headers)
+            callLock.lock()
+            let matches = (headers["call-id"] == activeCallID)
+            let cb = onCallStateChanged
+            callLock.unlock()
+            if matches {
+                log("📞 对方已挂断 (BYE)")
+                clearCallState()
+                cb?(.ended("对方已挂断"))
             }
+            return
+        }
+
+        if firstLine.hasPrefix("CANCEL ") {
+            sendSimple200OK(headers: headers)
+            callLock.lock()
+            let matches = (headers["call-id"] == activeCallID && !activeCallConnected)
+            let inviteHdrs = activeIncomingInviteHeaders
+            let cb = onCallStateChanged
+            callLock.unlock()
+            if matches {
+                if let inviteHdrs {
+                    sendStatusResponse(code: 487, reason: "Request Terminated", headers: inviteHdrs)
+                }
+                log("📞 对方已取消呼叫 (CANCEL)")
+                clearCallState()
+                cb?(.ended("对方已取消"))
+            }
+            return
         }
 
         if firstLine.hasPrefix("NOTIFY ") {
@@ -1034,8 +1503,163 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
-    private func sendSimple200OK(headers: [String: String]) {
-        var lines = ["SIP/2.0 200 OK"]
+    private func handleCallSIPResponse(code: Int, reason: String, headers: [String: String], bodyData: Data) {
+        callLock.lock()
+        guard let callIDVal = activeCallID, headers["call-id"] == callIDVal else {
+            callLock.unlock()
+            return
+        }
+        let cseqHeader = headers["cseq"]?.uppercased() ?? ""
+        guard cseqHeader.contains("INVITE") else {
+            callLock.unlock()
+            return
+        }
+        let number = activeCallNumber
+        let cb = onCallStateChanged
+
+        if let toHdr = headers["to"] {
+            activeCallToHeader = toHdr
+            if let tagRange = toHdr.lowercased().range(of: "tag=") {
+                let rest = toHdr[tagRange.upperBound...]
+                activeCallToTag = String(rest.prefix(while: { $0 != ";" && $0 != " " && $0 != ">" }))
+            }
+        }
+        if let contact = headers["contact"],
+           let l = contact.firstIndex(of: "<"),
+           let r = contact.firstIndex(of: ">"), l < r {
+            activeCallRemoteTarget = String(contact[contact.index(after: l)..<r])
+        }
+        if let rr = headers["record-route"], !rr.isEmpty {
+            activeCallRecordRoute = rr
+        }
+
+        let sdpText = String(data: bodyData, encoding: .utf8) ?? ""
+        if !sdpText.isEmpty, let parsedSDP = parseSDP(sdpText) {
+            activeCallRemoteIP = parsedSDP.ip
+            activeCallRemoteRTPPort = parsedSDP.port
+            activeCallPayloadType = parsedSDP.payloadType
+        }
+        let remoteIP = activeCallRemoteIP
+        let remotePort = activeCallRemoteRTPPort
+        let pt = activeCallPayloadType
+        let remoteTarget = activeCallRemoteTarget
+        let fromHdr = activeCallFromHeader
+        let toHdr = activeCallToHeader
+        let recRoute = activeCallRecordRoute
+        let origCSeq = activeCallCSeq
+        let origBranch = activeCallBranch
+        let alreadyConnected = activeCallConnected
+
+        if code == 200 && !alreadyConnected {
+            activeCallConnected = true
+        }
+        callLock.unlock()
+
+        if code == 180 || code == 183 {
+            log("📞 对方振铃中 (\(code) \(reason))")
+            cb?(.ringing(number))
+            return
+        }
+
+        if code == 200 && !alreadyConnected {
+            sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: nil)
+            log("✅ 呼叫已接通，启动 G.711 RTP (\(remoteIP):\(remotePort), PT=\(pt))")
+            startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, payloadType: pt)
+            cb?(.connected(number, Date()))
+            return
+        }
+
+        if code >= 400 {
+            sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: origBranch)
+            log("❌ 呼叫被拒绝或失败：\(code) \(reason)")
+            clearCallState()
+            cb?(.ended("呼叫失败 (\(code))"))
+        }
+    }
+
+    private func handleIncomingInvite(headers: [String: String], bodyData: Data) {
+        callLock.lock()
+        let busy = (activeCallID != nil)
+        callLock.unlock()
+        if busy {
+            sendStatusResponse(code: 486, reason: "Busy Here", headers: headers)
+            return
+        }
+        guard let callIDVal = headers["call-id"] else { return }
+        let caller = extractSIPUser(headers["from"]) ?? "未知来电"
+        let toTag = String(UUID().uuidString.prefix(8)).lowercased()
+        let localRTP = UInt16(Int.random(in: 16384...32760) & ~1)
+        let sdpText = String(data: bodyData, encoding: .utf8) ?? ""
+        let parsedSDP = parseSDP(sdpText)
+
+        var toHdr = headers["to"] ?? "<\(activeIMPU)>"
+        if !toHdr.lowercased().contains("tag=") {
+            toHdr += ";tag=\(toTag)"
+        }
+        var remoteTarget = activeIMPU
+        if let contact = headers["contact"],
+           let l = contact.firstIndex(of: "<"),
+           let r = contact.firstIndex(of: ">"), l < r {
+            remoteTarget = String(contact[contact.index(after: l)..<r])
+        }
+
+        callLock.lock()
+        activeCallID = callIDVal
+        activeCallToTag = toTag
+        activeCallFromHeader = headers["from"] ?? ""
+        activeCallToHeader = toHdr
+        activeCallRemoteTarget = remoteTarget
+        activeCallRemoteIP = parsedSDP?.ip ?? ""
+        activeCallRemoteRTPPort = parsedSDP?.port ?? 0
+        activeCallPayloadType = parsedSDP?.payloadType ?? 0
+        activeCallLocalRTPPort = localRTP
+        activeCallNumber = caller
+        activeCallConnected = false
+        activeCallIsIncoming = true
+        activeCallRecordRoute = headers["record-route"]
+        activeIncomingInviteHeaders = headers
+        let cb = onCallStateChanged
+        callLock.unlock()
+
+        log("📲 收到来电：\(caller) (RTP \(parsedSDP?.ip ?? "—"):\(parsedSDP?.port ?? 0), PT=\(parsedSDP?.payloadType ?? 0))")
+        var ringingHeaders = headers
+        ringingHeaders["to"] = toHdr
+        sendStatusResponse(code: 180, reason: "Ringing", headers: ringingHeaders)
+        cb?(.incoming(caller))
+    }
+
+    private func sendCallACK(callID: String, remoteTarget: String, fromHdr: String, toHdr: String, cseq: Int, route: String?, branch: String? = nil) {
+        let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
+        let viaPort = activeGm != nil ? clientPortS : localPort
+        let viaBranch = (branch?.isEmpty == false) ? branch! : "z9hG4bK-\(UUID().uuidString.prefix(8).lowercased())"
+        var lines = [
+            "ACK \(remoteTarget) SIP/2.0",
+            "Via: SIP/2.0/UDP \(hostToken):\(viaPort);branch=\(viaBranch);rport",
+            "Max-Forwards: 70",
+            "From: \(fromHdr)",
+            "To: \(toHdr)",
+            "Call-ID: \(callID)",
+            "CSeq: \(cseq) ACK"
+        ]
+        if let rr = route ?? activeServiceRoute, !rr.isEmpty {
+            lines.append("Route: \(rr)")
+        }
+        if let sv = activeSecurityVerify, !sv.isEmpty {
+            lines.append("Require: sec-agree")
+            lines.append("Proxy-Require: sec-agree")
+            lines.append("Security-Verify: \(sv)")
+        }
+        lines.append("Content-Length: 0")
+        lines.append("")
+        lines.append("")
+        let data = Data(lines.joined(separator: "\r\n").utf8)
+        Task {
+            try? await sendSIPDatagram(data, label: "SIP ACK")
+        }
+    }
+
+    private func sendStatusResponse(code: Int, reason: String, headers: [String: String]) {
+        var lines = ["SIP/2.0 \(code) \(reason)"]
         for key in ["via", "from", "to", "call-id", "cseq"] {
             if let val = headers[key] {
                 let title = key.split(separator: "-").map { $0.capitalized }.joined(separator: "-")
@@ -1047,8 +1671,12 @@ final class IMSClient: @unchecked Sendable {
         lines.append("")
         let data = Data(lines.joined(separator: "\r\n").utf8)
         Task {
-            try? await sendSIPDatagram(data, label: "SIP 200 OK")
+            try? await sendSIPDatagram(data, label: "SIP \(code) \(reason)")
         }
+    }
+
+    private func sendSimple200OK(headers: [String: String]) {
+        sendStatusResponse(code: 200, reason: "OK", headers: headers)
     }
 
     private func sendRPAck(msgRef: UInt8, replyToHeader: String?, callIDHeader: String?) {
@@ -1096,8 +1724,16 @@ final class IMSClient: @unchecked Sendable {
 
     private func extractSIPUser(_ fromHeader: String?) -> String? {
         guard let fromHeader else { return nil }
-        if let start = fromHeader.range(of: "sip:")?.upperBound {
-            let rest = fromHeader[start...]
+        let lower = fromHeader.lowercased()
+        if let start = lower.range(of: "tel:")?.upperBound {
+            let idx = fromHeader.index(fromHeader.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: start))
+            let rest = fromHeader[idx...]
+            let user = rest.prefix(while: { $0 != ";" && $0 != ">" && $0 != " " })
+            if !user.isEmpty { return String(user) }
+        }
+        if let start = lower.range(of: "sip:")?.upperBound {
+            let idx = fromHeader.index(fromHeader.startIndex, offsetBy: lower.distance(from: lower.startIndex, to: start))
+            let rest = fromHeader[idx...]
             if let end = rest.firstIndex(of: "@") {
                 return String(rest[..<end])
             }

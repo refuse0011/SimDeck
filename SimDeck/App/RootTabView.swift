@@ -20,6 +20,11 @@ struct RootTabView: View {
                     Label("信息", systemImage: "message")
                 }
 
+            PhoneView(voWiFiManager: container.voWiFiManager)
+                .tabItem {
+                    Label("电话", systemImage: "phone")
+                }
+
             GatewayView(bonjourBrowser: container.bonjourBrowser)
                 .tabItem {
                     Label("网关", systemImage: "network")
