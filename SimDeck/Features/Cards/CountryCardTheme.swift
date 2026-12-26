@@ -173,12 +173,20 @@ enum CountryCardTheme {
         Preset(id: "PH", title: "菲律宾 · 马荣火山", subtitle: "蓝红金光芒 · 热带海湾"),
         Preset(id: "GE", title: "格鲁吉亚 · 圣三一教堂", subtitle: "红白十字丝带 · 卡兹别克雪山"),
         Preset(id: "JP", title: "日本 · 富士山与鸟居", subtitle: "和纸绯日 · 樱花湖畔"),
+        Preset(id: "KR", title: "韩国 · 景福宫与南山塔", subtitle: "太极丝带 · 暮色宫檐"),
+        Preset(id: "TW", title: "中国台湾 · 台北 101", subtitle: "蓝红暮光 · 阿里山云海"),
         Preset(id: "TH", title: "泰国 · 郑王庙", subtitle: "红白蓝旗带 · 湄南河暮色"),
+        Preset(id: "MY", title: "马来西亚 · 双子塔", subtitle: "星月蓝红 · 热带倒影"),
         Preset(id: "US", title: "美国 · 自由女神像", subtitle: "星条暮光 · 曼哈顿天际线"),
+        Preset(id: "CA", title: "加拿大 · 落基山与枫叶", subtitle: "枫红碧湖 · 国家电视塔"),
+        Preset(id: "AU", title: "澳大利亚 · 悉尼歌剧院", subtitle: "南十字星 · 海港大桥暮色"),
         Preset(id: "HK", title: "中国香港 · 维多利亚港", subtitle: "紫荆绯红 · 金色帆影"),
         Preset(id: "CN", title: "中国 · 天坛与长城", subtitle: "漆红金云 · 远山暮辉"),
         Preset(id: "SG", title: "新加坡 · 滨海湾金沙", subtitle: "红白暮色 · 擎天树倒影"),
         Preset(id: "FR", title: "法国 · 埃菲尔铁塔", subtitle: "蓝白红水彩 · 塞纳河畔"),
+        Preset(id: "NL", title: "荷兰 · 阿姆斯特丹运河", subtitle: "红白蓝暮色 · 风车与郁金香"),
+        Preset(id: "ES", title: "西班牙 · 圣家族大教堂", subtitle: "红黄落日 · 地中海剪影"),
+        Preset(id: "IT", title: "意大利 · 罗马斗兽场", subtitle: "绿白红水彩 · 托斯卡纳余晖"),
         Preset(id: "OBSIDIAN", title: "曜石黑", subtitle: "极简深邃金属光泽"),
         Preset(id: "AURORA", title: "极光蓝", subtitle: "深蓝靛紫渐变光晕"),
         Preset(id: "EMERALD", title: "祖母绿", subtitle: "深林墨绿金属质感")
@@ -192,12 +200,20 @@ enum CountryCardTheme {
         case "PH": return "card_bg_ph"
         case "GE": return "card_bg_ge"
         case "JP": return "card_bg_jp"
+        case "KR": return "card_bg_kr"
+        case "TW": return "card_bg_tw"
         case "TH": return "card_bg_th"
+        case "MY": return "card_bg_my"
         case "US": return "card_bg_us"
+        case "CA": return "card_bg_ca"
+        case "AU": return "card_bg_au"
         case "HK": return "card_bg_hk"
         case "CN": return "card_bg_cn"
         case "SG": return "card_bg_sg"
         case "FR": return "card_bg_fr"
+        case "NL": return "card_bg_nl"
+        case "ES": return "card_bg_es"
+        case "IT": return "card_bg_it"
         default: return nil
         }
     }
