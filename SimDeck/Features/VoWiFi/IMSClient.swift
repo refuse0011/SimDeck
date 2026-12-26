@@ -169,8 +169,28 @@ final class IMSClient: @unchecked Sendable {
     private var activeCallIsIncoming: Bool = false
     private var activeCallRecordRoute: String?
     private var activeIncomingInviteHeaders: [String: String]?
+    private var activeCallProbeIndex: Int = 0
+    private var activeCallAutoProbeEnabled: Bool = false
     private var rtpTxCount: Int = 0
     private var rtpRxCount: Int = 0
+
+    private enum SDPProbeProfile: CaseIterable {
+        case oa0
+        case oa1Mode
+        case avpfOA0
+        case amrNBOA0
+        case savpProbe
+
+        var label: String {
+            switch self {
+            case .oa0: return "AMR-WB/AMR (oa=0)"
+            case .oa1Mode: return "AMR-WB/AMR (oa=1, mcc=2)"
+            case .avpfOA0: return "RTP/AVPF (oa=0)"
+            case .amrNBOA0: return "AMR-NB only (oa=0)"
+            case .savpProbe: return "RTP/SAVP SRTP探测"
+            }
+        }
+    }
 
     init(
         session: IKEv2Session,
@@ -790,8 +810,12 @@ final class IMSClient: @unchecked Sendable {
         rtpEngine.setSpeaker(enabled)
     }
 
-    /// Initiates an outgoing VoWiFi voice call (SIP INVITE + SDP G.711 PCMU/PCMA).
+    /// Initiates an outgoing VoWiFi voice call (SIP INVITE + SDP AMR-WB/AMR/G.711 with 488 auto-probe).
     func makeCall(to destination: String) async throws {
+        try await sendInvite(to: destination, probeIndex: 0)
+    }
+
+    private func sendInvite(to destination: String, probeIndex: Int) async throws {
         guard !activePCSCFIP.isEmpty else {
             throw IMSClientError.missingConfig("IMS 尚未注册就绪")
         }
@@ -800,6 +824,9 @@ final class IMSClient: @unchecked Sendable {
         guard !cleanDest.isEmpty else {
             throw IMSClientError.missingConfig("请输入有效的拨号号码")
         }
+
+        let profiles = SDPProbeProfile.allCases
+        let profile = profiles[min(max(0, probeIndex), profiles.count - 1)]
 
         let newCallID = UUID().uuidString.lowercased()
         let newFromTag = String(UUID().uuidString.prefix(8)).lowercased()
@@ -812,7 +839,7 @@ final class IMSClient: @unchecked Sendable {
         let fromHeader = "<\(prefURI)>;tag=\(newFromTag)"
         let toHeader = "<\(reqURI)>"
 
-        let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: rtpPort, answerCodec: nil)
+        let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: rtpPort, answerCodec: nil, probeProfile: profile)
         let sdpData = Data(sdp.utf8)
 
         var lines = [
@@ -861,13 +888,17 @@ final class IMSClient: @unchecked Sendable {
             activeCallIsIncoming = false
             activeCallRecordRoute = nil
             activeIncomingInviteHeaders = nil
+            activeCallProbeIndex = probeIndex
+            activeCallAutoProbeEnabled = true
             return onCallStateChanged
         }
 
-        log("📞 发起呼叫 \(cleanDest) (INVITE \(packet.count)B, SDP \(sdpData.count)B, RTP :\(rtpPort))")
-        cb?(.calling(cleanDest))
+        log("📞 呼叫 \(cleanDest) [\(probeIndex + 1)/\(profiles.count): \(profile.label)] (INVITE \(packet.count)B, SDP \(sdpData.count)B, RTP :\(rtpPort))")
+        if probeIndex == 0 {
+            cb?(.calling(cleanDest))
+        }
         do {
-            try await sendSIPDatagram(packet, label: "SIP INVITE")
+            try await sendSIPDatagram(packet, label: "SIP INVITE #\(probeIndex + 1)")
         } catch {
             clearCallState()
             cb?(.ended("呼叫发送失败"))
@@ -1100,7 +1131,13 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
-    private func buildSDP(localIP: String, useIPv6: Bool, rtpPort: UInt16, answerCodec: VoWiFiAudioCodec?) -> String {
+    private func buildSDP(
+        localIP: String,
+        useIPv6: Bool,
+        rtpPort: UInt16,
+        answerCodec: VoWiFiAudioCodec?,
+        probeProfile: SDPProbeProfile = .oa0
+    ) -> String {
         let addrType = useIPv6 ? "IP6" : "IP4"
         var lines = [
             "v=0",
@@ -1117,17 +1154,58 @@ final class IMSClient: @unchecked Sendable {
             if c.kind == .amrWB || c.kind == .amrNB {
                 lines.append("a=fmtp:\(c.payloadType) octet-align=\(c.octetAligned ? 1 : 0)")
             }
+            lines.append("a=rtpmap:101 telephone-event/8000")
         } else {
-            // Keep SDP compact so IPv6 INVITE + Gm IPsec stays under the 1500B MTU (Lebara drops >1500B)
-            lines.append("m=audio \(rtpPort) RTP/AVP 104 102 8 101")
-            lines.append("b=AS:49")
-            lines.append("a=rtpmap:104 AMR-WB/16000")
-            lines.append("a=fmtp:104 octet-align=1")
-            lines.append("a=rtpmap:102 AMR/8000")
-            lines.append("a=fmtp:102 octet-align=1")
-            lines.append("a=rtpmap:8 PCMA/8000")
+            switch probeProfile {
+            case .oa0:
+                lines.append("m=audio \(rtpPort) RTP/AVP 104 102 8 101")
+                lines.append("b=AS:49")
+                lines.append("a=rtpmap:104 AMR-WB/16000")
+                lines.append("a=fmtp:104 octet-align=0")
+                lines.append("a=rtpmap:102 AMR/8000")
+                lines.append("a=fmtp:102 octet-align=0")
+                lines.append("a=rtpmap:8 PCMA/8000")
+                lines.append("a=rtpmap:101 telephone-event/8000")
+            case .oa1Mode:
+                lines.append("m=audio \(rtpPort) RTP/AVP 104 102 101")
+                lines.append("b=AS:49")
+                lines.append("a=rtpmap:104 AMR-WB/16000")
+                lines.append("a=fmtp:104 mode-change-capability=2;max-red=0;octet-align=1")
+                lines.append("a=rtpmap:102 AMR/8000")
+                lines.append("a=fmtp:102 mode-change-capability=2;max-red=0;octet-align=1")
+                lines.append("a=rtpmap:101 telephone-event/8000")
+            case .avpfOA0:
+                lines.append("m=audio \(rtpPort) RTP/AVPF 104 102 101")
+                lines.append("b=AS:49")
+                lines.append("b=RS:0")
+                lines.append("b=RR:0")
+                lines.append("a=rtpmap:104 AMR-WB/16000")
+                lines.append("a=fmtp:104 octet-align=0")
+                lines.append("a=rtpmap:102 AMR/8000")
+                lines.append("a=fmtp:102 octet-align=0")
+                lines.append("a=rtpmap:101 telephone-event/16000")
+            case .amrNBOA0:
+                lines.append("m=audio \(rtpPort) RTP/AVP 102 8 0 101")
+                lines.append("b=AS:37")
+                lines.append("a=rtpmap:102 AMR/8000")
+                lines.append("a=fmtp:102 octet-align=0")
+                lines.append("a=rtpmap:8 PCMA/8000")
+                lines.append("a=rtpmap:0 PCMU/8000")
+                lines.append("a=rtpmap:101 telephone-event/8000")
+            case .savpProbe:
+                var key = [UInt8](repeating: 0, count: 30)
+                _ = SecRandomCopyBytes(kSecRandomDefault, 30, &key)
+                let keyB64 = Data(key).base64EncodedString()
+                lines.append("m=audio \(rtpPort) RTP/SAVP 104 102 101")
+                lines.append("b=AS:49")
+                lines.append("a=crypto:1 AES_CM_128_HMAC_SHA1_80 inline:\(keyB64)")
+                lines.append("a=rtpmap:104 AMR-WB/16000")
+                lines.append("a=fmtp:104 octet-align=0")
+                lines.append("a=rtpmap:102 AMR/8000")
+                lines.append("a=fmtp:102 octet-align=0")
+                lines.append("a=rtpmap:101 telephone-event/8000")
+            }
         }
-        lines.append("a=rtpmap:101 telephone-event/8000")
         lines.append("a=ptime:20")
         lines.append("a=sendrecv")
         lines.append("")
@@ -1627,6 +1705,8 @@ final class IMSClient: @unchecked Sendable {
         let origCSeq = activeCallCSeq
         let origBranch = activeCallBranch
         let alreadyConnected = activeCallConnected
+        let probeIdx = activeCallProbeIndex
+        let autoProbe = activeCallAutoProbeEnabled
 
         if code == 200 && !alreadyConnected {
             activeCallConnected = true
@@ -1636,7 +1716,8 @@ final class IMSClient: @unchecked Sendable {
         if code == 180 || code == 183 {
             let sdpInfo = !remoteIP.isEmpty ? " SDP=\(remoteIP):\(remotePort) \(codec.displayName)" : ""
             let reqHdr = headers["require"].map { " Require=\($0)" } ?? ""
-            log("📞 对方振铃中 (\(code) \(reason))\(sdpInfo)\(reqHdr)")
+            let label = SDPProbeProfile.allCases[min(probeIdx, SDPProbeProfile.allCases.count - 1)].label
+            log("📞 对方振铃中 (\(code) \(reason)) [命中: \(label)]\(sdpInfo)\(reqHdr)")
             cb?(.ringing(number))
             return
         }
@@ -1646,6 +1727,26 @@ final class IMSClient: @unchecked Sendable {
             log("✅ 呼叫已接通，启动 \(codec.displayName) RTP (\(remoteIP):\(remotePort))")
             startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, codec: codec)
             cb?(.connected(number, Date()))
+            return
+        }
+
+        if code == 488 && autoProbe && probeIdx + 1 < SDPProbeProfile.allCases.count {
+            let shouldRetry = withCallLock { () -> Bool in
+                guard activeCallID == callIDVal && activeCallAutoProbeEnabled else { return false }
+                activeCallAutoProbeEnabled = false
+                return true
+            }
+            sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: origBranch)
+            guard shouldRetry else { return }
+            let curLabel = SDPProbeProfile.allCases[probeIdx].label
+            log("ℹ️ 探测 [\(curLabel)] 返回 488，自动切换下一种 SDP 配置重试…")
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard let self else { return }
+                let stillSame = self.withCallLock { self.activeCallID == callIDVal }
+                guard stillSame else { return }
+                try? await self.sendInvite(to: number, probeIndex: probeIdx + 1)
+            }
             return
         }
 
