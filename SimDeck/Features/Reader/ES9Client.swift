@@ -46,6 +46,23 @@ struct ES9GetBPPResponse {
 private final class ES9SessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
     var logHandler: ((String) -> Void)?
 
+    // Official GSMA Association - RSP2 Root CI1 (SHA256 5E:3E:91:FD:...:6B:B3, valid 2017–2052)
+    private static let gsmaRSP2RootCI1DER = Data(base64Encoded:
+        "MIICSTCCAe+gAwIBAgIQbmhWeneg7nyF7hg5Y9+qejAKBggqhkjOPQQDAjBEMRgw" +
+        "FgYDVQQKEw9HU00gQXNzb2NpYXRpb24xKDAmBgNVBAMTH0dTTSBBc3NvY2lhdGlv" +
+        "biAtIFJTUDIgUm9vdCBDSTEwIBcNMTcwMjIyMDAwMDAwWhgPMjA1MjAyMjEyMzU5" +
+        "NTlaMEQxGDAWBgNVBAoTD0dTTSBBc3NvY2lhdGlvbjEoMCYGA1UEAxMfR1NNIEFz" +
+        "c29jaWF0aW9uIC0gUlNQMiBSb290IENJMTBZMBMGByqGSM49AgEGCCqGSM49AwEH" +
+        "A0IABJ1qutL0HCMX52GJ6/jeibsAqZfULWj/X10p/Min6seZN+hf5llovbCNuB2n" +
+        "unLz+O8UD0SUCBUVo8e6n9X1TuajgcAwgb0wDgYDVR0PAQH/BAQDAgEGMA8GA1Ud" +
+        "EwEB/wQFMAMBAf8wEwYDVR0RBAwwCogIKwYBBAGC6WAwFwYDVR0gAQH/BA0wCzAJ" +
+        "BgdngRIBAgEAME0GA1UdHwRGMEQwQqBAoD6GPGh0dHA6Ly9nc21hLWNybC5zeW1h" +
+        "dXRoLmNvbS9vZmZsaW5lY2EvZ3NtYS1yc3AyLXJvb3QtY2kxLmNybDAdBgNVHQ4E" +
+        "FgQUgTcPUSXQsdQI1MOyMubSXnlb6/swCgYIKoZIzj0EAwIDSAAwRQIgIJdYsOMF" +
+        "WziPK7l8nh5mu0qiRiVf25oa9ullG/OIASwCIQDqCmDrYf+GziHXBOiwJwnBaeBO" +
+        "aFsiLzIEOaUuZwdNUw=="
+    )
+
     private func handleChallenge(
         _ challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
@@ -53,12 +70,16 @@ private final class ES9SessionDelegate: NSObject, URLSessionDelegate, URLSession
         let method = challenge.protectionSpace.authenticationMethod
         let host = challenge.protectionSpace.host
         logHandler?("ES9 TLS challenge: host=\(host) method=\(method)")
-        // GSMA SM-DP+ servers often present certificates signed by the GSMA RSP CI rather than
-        // a public web CA in the iOS system trust store. SGP.22 performs hardware certificate
-        // verification inside the eUICC during authentication/download; notifications are already
-        // eUICC-signed payloads.
         if method == NSURLAuthenticationMethodServerTrust,
            let trust = challenge.protectionSpace.serverTrust {
+            if let der = Self.gsmaRSP2RootCI1DER,
+               let rootCert = SecCertificateCreateWithData(nil, der as CFData) {
+                SecTrustSetAnchorCertificates(trust, [rootCert] as CFArray)
+                SecTrustSetAnchorCertificatesOnly(trust, false)
+            }
+            var evalErr: CFError?
+            let ok = SecTrustEvaluateWithError(trust, &evalErr)
+            logHandler?("ES9 SecTrust eval ok=\(ok) err=\(evalErr.map { String(describing: $0) } ?? "nil")")
             if let exceptions = SecTrustCopyExceptions(trust) {
                 SecTrustSetExceptions(trust, exceptions)
             }
@@ -256,6 +277,7 @@ final class ES9Client {
     ) async throws -> (statusCode: Int, body: Data) {
         let tlsOptions = NWProtocolTLS.Options()
         sec_protocol_options_set_min_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
+        sec_protocol_options_set_max_tls_protocol_version(tlsOptions.securityProtocolOptions, .TLSv12)
         sec_protocol_options_set_tls_server_name(tlsOptions.securityProtocolOptions, host)
         sec_protocol_options_set_verify_block(tlsOptions.securityProtocolOptions, { _, _, complete in
             // GSMA SM-DP+ uses RSP2 Root CI1 not present in Apple's default trust store.
@@ -302,7 +324,7 @@ final class ES9Client {
             "User-Agent: gsma-rsp-lpad",
             "X-Admin-Protocol: gsma/rsp/v2.2.0",
             "Content-Length: \(body.count)",
-            "Connection: close",
+            "Connection: keep-alive",
             "",
             ""
         ].joined(separator: "\r\n")
@@ -361,8 +383,13 @@ final class ES9Client {
                     }
                     if let err {
                         log?("ES9(NW) rxErr=\(err.localizedDescription) got=\(buf.count)B expected=\(expectedTotal.map(String.init) ?? "nil")")
-                        if !buf.isEmpty { finish(.success(buf)) }
-                        else { finish(.failure(err)) }
+                        if let expectedTotal, buf.count < expectedTotal {
+                            finish(.failure(ES9Error.invalidResponse("响应被截断 (\(buf.count)/\(expectedTotal)B)")))
+                        } else if !buf.isEmpty {
+                            finish(.success(buf))
+                        } else {
+                            finish(.failure(err))
+                        }
                         return
                     }
                     if isComplete {
