@@ -706,7 +706,8 @@ final class USBSmartCardReaderManager: ObservableObject {
         func sendSegment(_ seg: Data, label: String) async throws -> Data {
             dummyLogs.removeAll()
             do {
-                let r = try await sendES10(card: card, payload: seg, label: label, logs: &dummyLogs)
+                // Use pure Case 3 (no Le) on BPP STORE DATA segments, matching lpac euicc.c exactly.
+                let r = try await sendES10(card: card, payload: seg, label: label, logs: &dummyLogs, forceCase3: true)
                 if !r.isEmpty { lastResult = r }
                 return r
             } catch {
@@ -955,7 +956,8 @@ final class USBSmartCardReaderManager: ObservableObject {
         card: TKSmartCard,
         payload: Data,
         label: String,
-        logs: inout [String]
+        logs: inout [String],
+        forceCase3: Bool = false
     ) async throws -> Data {
         let maxChunk = 120 // Matches lpac default es10x_mss for broad eUICC compatibility
         var offset = 0
@@ -969,21 +971,21 @@ final class USBSmartCardReaderManager: ObservableObject {
             let p1: UInt8 = isLast ? 0x91 : 0x11
 
             // Intermediate chunks (p1=0x11) must NOT carry Le (Case 3) per GSMA SGP.22;
-            // only the final chunk (p1=0x91) requests response data (Case 4 with Case 3 fallback).
+            // only the final chunk (p1=0x91) requests response data unless forceCase3 is set (lpac BPP).
             var resp: RawAPDUResponse
-            if isLast {
+            if isLast && !forceCase3 {
                 do {
                     resp = try await transmit(
                         card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: 0
                     )
-                    if resp.sw == 0x6700 || resp.sw == 0x6985 || resp.sw == 0x6E00 {
+                    if resp.sw == 0x6700 || resp.sw == 0x6985 || resp.sw == 0x6A86 || resp.sw == 0x6E00 {
                         resp = try await transmit(
                             card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
                         )
                     }
                 } catch {
                     let msg = error.localizedDescription
-                    if msg.contains("6700") || msg.contains("6985") || msg.contains("6E00") {
+                    if msg.contains("6700") || msg.contains("6985") || msg.contains("6a86") || msg.contains("6A86") || msg.contains("6E00") {
                         resp = try await transmit(
                             card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
                         )
@@ -992,11 +994,16 @@ final class USBSmartCardReaderManager: ObservableObject {
                     }
                 }
             } else {
-                resp = try await transmit(
-                    card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
-                )
+                do {
+                    resp = try await transmit(
+                        card: card, cla: 0x80, ins: 0xE2, p1: p1, p2: seq, data: chunk, le: nil
+                    )
+                } catch {
+                    logs.append(String(format: "%@[%d] p1=%02X p2=%02X len=%d le=nil ERR=%@", label, seq, p1, seq, chunk.count, error.localizedDescription))
+                    throw error
+                }
             }
-            logs.append(String(format: "%@[%d]: SW=%04X len=%d", label, seq, resp.sw, resp.data.count))
+            logs.append(String(format: "%@[%d] p1=%02X p2=%02X len=%d: SW=%04X rlen=%d", label, seq, p1, seq, chunk.count, resp.sw, resp.data.count))
             response.append(resp.data)
 
             if resp.sw == 0x6310 {
