@@ -1099,21 +1099,35 @@ final class USBSmartCardReaderManager: ObservableObject {
                 let search = BERTLV.encode(tag: 0xA0, children: [
                     BERTLV.encode(tag: 0x80, value: Self.encodeUnsignedInt(record.seqNumber))
                 ])
-                let req = BERTLV.encode(tag: 0xBF2B, children: [search])
-                let resp = try await Self.sendES10(card: card, payload: req)
+                let reqBySeq = BERTLV.encode(tag: 0xBF2B, children: [search])
+                let resp = try await Self.sendES10(card: card, payload: reqBySeq)
                 let nodes = BERTLV.parse(resp)
-                guard let root = nodes.first(where: { $0.tag == 0xBF2B }) else {
-                    throw EUICCError.es10Error("BF2B 响应格式异常")
+                if let root = nodes.first(where: { $0.tag == 0xBF2B }),
+                   let listNode = root.children.first(where: { $0.tag == 0xA0 }),
+                   let notifNode = listNode.children.first {
+                    return BERTLV.encode(tag: notifNode.tag, value: notifNode.value)
                 }
-                if let errNode = root.children.first(where: { $0.tag == 0x81 }) {
+
+                // Fallback: fetch all pending notifications via BF2B 00 and locate matching seqNumber
+                let reqAll = BERTLV.encode(tag: 0xBF2B, value: Data())
+                let respAll = try await Self.sendES10(card: card, payload: reqAll)
+                let allNodes = BERTLV.parse(respAll)
+                if let rootAll = allNodes.first(where: { $0.tag == 0xBF2B }),
+                   let listAll = rootAll.children.first(where: { $0.tag == 0xA0 }) {
+                    for notifNode in listAll.children {
+                        if let seqNode = notifNode.deepFirst(tag: 0x80),
+                           BERTLV.parseUnsignedInt(seqNode.value) == record.seqNumber {
+                            return BERTLV.encode(tag: notifNode.tag, value: notifNode.value)
+                        }
+                    }
+                }
+
+                if let root = nodes.first(where: { $0.tag == 0xBF2B }),
+                   let errNode = root.children.first(where: { $0.tag == 0x81 }) {
                     let code = errNode.value.first ?? 0
                     throw EUICCError.es10Error("卡内取不出完整内容 (错误码 \(code))")
                 }
-                guard let listNode = root.children.first(where: { $0.tag == 0xA0 }),
-                      let notifNode = listNode.children.first else {
-                    throw EUICCError.es10Error("卡内未找到通知 #\(record.seqNumber)")
-                }
-                return BERTLV.encode(tag: notifNode.tag, value: notifNode.value)
+                throw EUICCError.es10Error("卡内未找到通知 #\(record.seqNumber)")
             }
 
             try await es9Client.handleNotification(smdpHost: record.address, pendingNotification: pendingTLV)
