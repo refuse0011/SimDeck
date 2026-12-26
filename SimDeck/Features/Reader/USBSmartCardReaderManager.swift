@@ -996,7 +996,11 @@ final class USBSmartCardReaderManager: ObservableObject {
 
         do {
             let eid = euiccInfo.eid
-            let fetched: [EUICCNotificationRecord] = try await withCardSession(slotName: slotName, selectISDR: true) { card in
+            let fetched: [EUICCNotificationRecord] = try await withCardSession(slotName: slotName) { card, _ in
+                let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
+                guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
+                    throw EUICCError.selectISDRFailed(sel.sw)
+                }
                 let req = BERTLV.encode(tag: 0xBF28, value: Data())
                 let resp = try await Self.sendES10(card: card, payload: req)
                 let rootNodes = BERTLV.parse(resp)
@@ -1075,7 +1079,11 @@ final class USBSmartCardReaderManager: ObservableObject {
         defer { activeNotificationID = nil }
 
         do {
-            let pendingTLV: Data = try await withCardSession(slotName: slotName, selectISDR: true) { card in
+            let pendingTLV: Data = try await withCardSession(slotName: slotName) { card, _ in
+                let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
+                guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
+                    throw EUICCError.selectISDRFailed(sel.sw)
+                }
                 let search = BERTLV.encode(tag: 0xA0, children: [
                     BERTLV.encode(tag: 0x80, value: Self.encodeUnsignedInt(record.seqNumber))
                 ])
@@ -1121,7 +1129,11 @@ final class USBSmartCardReaderManager: ObservableObject {
 
         if record.isOnCard, let slotName = connectedSlotName {
             do {
-                _ = try await withCardSession(slotName: slotName, selectISDR: true) { card in
+                _ = try await withCardSession(slotName: slotName) { card, _ in
+                    let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
+                    guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
+                        throw EUICCError.selectISDRFailed(sel.sw)
+                    }
                     let req = BERTLV.encode(tag: 0xBF30, children: [
                         BERTLV.encode(tag: 0x80, value: Self.encodeUnsignedInt(record.seqNumber))
                     ])
