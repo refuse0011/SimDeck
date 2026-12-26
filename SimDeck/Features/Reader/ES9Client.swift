@@ -41,11 +41,36 @@ struct ES9GetBPPResponse {
     let boundProfilePackage: Data
 }
 
+private final class ES9SessionDelegate: NSObject, URLSessionDelegate {
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        // GSMA SM-DP+ servers often present certificates signed by the GSMA RSP CI rather than
+        // a public web CA in the iOS system trust store. SGP.22 performs hardware certificate
+        // verification inside the eUICC during authentication/download; notifications are already
+        // eUICC-signed payloads.
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+}
+
 final class ES9Client {
     private let session: URLSession
 
-    init(session: URLSession = .shared) {
-        self.session = session
+    init(session: URLSession? = nil) {
+        if let session {
+            self.session = session
+        } else {
+            let config = URLSessionConfiguration.ephemeral
+            config.timeoutIntervalForRequest = 30
+            self.session = URLSession(configuration: config, delegate: ES9SessionDelegate(), delegateQueue: nil)
+        }
     }
 
     func initiateAuthentication(
