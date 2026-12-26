@@ -10,18 +10,20 @@ struct CardsListView: View {
     @State private var searchText = ""
     @State private var showingAddCard = false
     @State private var editingMetaCard: SimCardRecord?
+    @State private var editingAppearanceCard: SimCardRecord?
     @State private var confirmingKeepAliveCard: SimCardRecord?
     @State private var deletingCard: SimCardRecord?
     @State private var keepAliveRefreshToken = 0
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
     @ObservedObject private var iconStore = CarrierIconStore.shared
+    @ObservedObject private var visualStore = CardVisualStore.shared
     private let successHaptic = UINotificationFeedbackGenerator()
 
     private var gridColumns: [GridItem] {
         if sizeClass == .regular {
-            return [GridItem(.adaptive(minimum: 340, maximum: 540), spacing: 14)]
+            return [GridItem(.adaptive(minimum: 340, maximum: 520), spacing: 16)]
         }
-        return [GridItem(.flexible(), spacing: 12)]
+        return [GridItem(.flexible(), spacing: 14)]
     }
 
     private var filteredCards: [SimCardRecord] {
@@ -58,25 +60,31 @@ struct CardsListView: View {
                                 }
                                 .padding(.horizontal, 2)
 
-                                LazyVGrid(columns: gridColumns, spacing: 14) {
+                                LazyVGrid(columns: gridColumns, spacing: 16) {
                                     ForEach(filteredCards) { card in
                                         NavigationLink(destination: CardDetailView(card: card)) {
-                                            SimCardRow(
+                                            PhysicalSimCardView(
                                                 card: card,
                                                 metadataStore: metadataStore,
                                                 iconStore: iconStore,
+                                                visualStore: visualStore,
                                                 refreshToken: keepAliveRefreshToken,
                                                 onKeepAlive: {
                                                     confirmingKeepAliveCard = card
                                                 }
                                             )
                                         }
-                                        .buttonStyle(.plain)
+                                        .buttonStyle(SimDeckPressButtonStyle(scale: 0.985))
                                         .contextMenu {
                                             Button {
                                                 confirmingKeepAliveCard = card
                                             } label: {
                                                 Label("确认保号（+\(max(1, card.renewalCycleDays))天）", systemImage: "checkmark.shield")
+                                            }
+                                            Button {
+                                                editingAppearanceCard = card
+                                            } label: {
+                                                Label("更换卡面背景", systemImage: "photo.on.rectangle.angled")
                                             }
                                             if !card.iccid.isEmpty {
                                                 Button {
@@ -115,6 +123,10 @@ struct CardsListView: View {
             }
             .sheet(isPresented: $showingAddCard) {
                 AddSimCardSheet()
+            }
+            .sheet(item: $editingAppearanceCard) { card in
+                let iso = CountryCardTheme.resolveISO(countryCode: card.countryCode, phone: card.phoneNumber, iccid: card.iccid)
+                CardAppearanceSheet(cardID: card.id, cardTitle: card.nickname, resolvedISO: iso)
             }
             .sheet(item: $editingMetaCard) { card in
                 ProfileMetadataEditorSheet(
@@ -298,10 +310,13 @@ struct CardsListView: View {
     }
 }
 
-private struct SimCardRow: View {
+private struct PhysicalSimCardView: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.horizontalSizeClass) private var sizeClass
     let card: SimCardRecord
     @ObservedObject var metadataStore: ProfileMetadataStore
     @ObservedObject var iconStore: CarrierIconStore
+    @ObservedObject var visualStore: CardVisualStore
     let refreshToken: Int
     let onKeepAlive: () -> Void
 
@@ -330,153 +345,325 @@ private struct SimCardRow: View {
         return card.phoneNumber
     }
 
+    private var resolvedISO: String? {
+        CountryCardTheme.resolveISO(countryCode: card.countryCode, phone: displayPhone, iccid: card.iccid)
+    }
+
     private var autoFlag: String {
         if let f = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines), !f.isEmpty { return f }
-        if let iso = CountryLookup.iso(forPhoneNumber: displayPhone) ?? CountryLookup.iso(forICCID: card.iccid) {
-            return CountryLookup.flag(forISO: iso)
-        }
-        let cc = card.countryCode.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
-        if cc == "UK" { return CountryLookup.flag(forISO: "GB") }
-        if cc.count == 2 { return CountryLookup.flag(forISO: cc) }
+        if let iso = resolvedISO { return CountryLookup.flag(forISO: iso) }
         return ""
     }
 
-    private var lastKeepAliveDate: Date? {
-        let _ = refreshToken
-        let ts = UserDefaults.standard.double(forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
-        return ts > 0 ? Date(timeIntervalSince1970: ts) : nil
+    private var activeThemeKey: String {
+        let _ = visualStore.revision
+        if let override = visualStore.themeOverride(for: card.id), !override.isEmpty {
+            return override
+        }
+        return resolvedISO ?? "OBSIDIAN"
+    }
+
+    private var customImage: UIImage? {
+        let _ = visualStore.revision
+        return visualStore.customBackgroundImage(for: card.id)
+    }
+
+    private var isLightTop: Bool {
+        customImage == nil && CountryCardTheme.usesLightBackground(themeKey: activeThemeKey)
+    }
+
+    private var isPhoneMasked: Bool {
+        let _ = visualStore.revision
+        return visualStore.isPhoneMasked(for: card.id)
     }
 
     private var expiryProgress: Double {
+        let _ = refreshToken
         guard let days = card.daysUntilExpiry else { return 0 }
         let cycle = Double(max(1, card.renewalCycleDays))
         return max(0, min(1, Double(days) / cycle))
     }
 
     private var statusColor: Color {
-        guard let days = card.daysUntilExpiry else { return .secondary }
-        if days <= 7 { return .red }
-        if days <= 30 { return .orange }
-        return .green
+        guard let days = card.daysUntilExpiry else { return .white.opacity(0.6) }
+        if days <= 7 { return Color(red: 1.0, green: 0.36, blue: 0.36) }
+        if days <= 30 { return Color(red: 1.0, green: 0.72, blue: 0.24) }
+        return Color(red: 0.34, green: 0.90, blue: 0.48)
+    }
+
+    private var latestBillText: String? {
+        guard let latest = card.bills.sorted(by: { $0.date > $1.date }).first else { return nil }
+        return String(format: "%.2f %@", latest.amount, latest.currency)
+    }
+
+    private var cardHeight: CGFloat {
+        sizeClass == .regular ? 228 : 212
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            // Header
-            HStack(spacing: 12) {
-                CarrierIconView(
-                    iconURL: iconStore.iconURL(forKey: card.id.uuidString),
-                    size: 46,
-                    fallbackFlag: autoFlag.isEmpty ? nil : autoFlag,
-                    fallbackColors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green])
-                )
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 6) {
-                        Text(displayTitle)
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        if !autoFlag.isEmpty {
-                            Text(autoFlag)
-                                .font(.caption)
-                        }
-                        Spacer(minLength: 4)
-                        SimDeckStatusPill(title: card.kind.displayName, color: Color.accentColor, showDot: false)
-                    }
-                    HStack(spacing: 4) {
-                        Text(displayCarrier)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        if !displayPhone.isEmpty {
-                            Text("· \(displayPhone)")
-                                .font(.subheadline.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
-
-            // Middle: Keep-alive progress bar & linked dates
-            if let expiry = card.expiryDate, let days = card.daysUntilExpiry {
-                VStack(alignment: .leading, spacing: 6) {
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color(.tertiarySystemFill))
-                            Capsule()
-                                .fill(statusColor.gradient)
-                                .frame(width: max(days > 0 ? 6 : 0, geo.size.width * expiryProgress))
-                        }
-                    }
-                    .frame(height: 6)
-
-                    HStack(spacing: 6) {
-                        Text("周期 \(max(1, card.renewalCycleDays)) 天 · \(expiry.formatted(date: .abbreviated, time: .omitted)) 到期")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer()
-                        SimDeckStatusPill(
-                            title: days < 0 ? "已过期 \(-days) 天" : "剩余 \(days) 天",
-                            color: statusColor,
-                            showDot: false
-                        )
-                    }
-                }
-            } else {
-                Text("未设置保号到期日，点卡片详情即可启用")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
-
-            if let note = meta?.planNote.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-                Text(note)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-            }
-
-            Divider()
-
-            // Footer
-            HStack(spacing: 8) {
-                if let last = lastKeepAliveDate {
-                    Label("上次保号 \(last.formatted(date: .abbreviated, time: .omitted))", systemImage: "checkmark.circle")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else if !card.iccid.isEmpty {
-                    Text("ICCID …\(card.iccid.suffix(6))")
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.tertiary)
-                        .lineLimit(1)
+        ZStack(alignment: .bottom) {
+            // 1. Full-bleed background artwork or custom user photo
+            Group {
+                if let img = customImage {
+                    Image(uiImage: img)
+                        .resizable()
+                        .scaledToFill()
                 } else {
-                    Text("尚未记录保号")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    CountryCardArtwork(themeKey: activeThemeKey, seed: displayTitle + displayCarrier)
                 }
-                Spacer()
-                Button {
-                    onKeepAlive()
-                } label: {
-                    Label("保号", systemImage: "checkmark.shield.fill")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Color.accentColor)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+
+            // Subtle top readability vignette for custom photos
+            if customImage != nil {
+                LinearGradient(
+                    colors: [Color.black.opacity(0.32), .clear, Color.black.opacity(0.55)],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+
+            // 2. Foreground physical card layout
+            VStack(spacing: 0) {
+                // Top row: Card kind + uppercase country label
+                HStack(alignment: .center, spacing: 8) {
+                    Text(card.kind.displayName)
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(isLightTop ? Color.black.opacity(0.76) : Color.white.opacity(0.92))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(isLightTop ? Color.black.opacity(0.08) : Color.black.opacity(0.28))
                         .clipShape(Capsule())
+
+                    if !card.iccid.isEmpty {
+                        Text("…\(card.iccid.suffix(4))")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .foregroundStyle(isLightTop ? Color.black.opacity(0.45) : Color.white.opacity(0.58))
+                    }
+
+                    Spacer()
+
+                    Text(CountryCardTheme.englishName(forISO: resolvedISO))
+                        .font(.system(size: 11, weight: .bold))
+                        .tracking(1.3)
+                        .foregroundStyle(isLightTop ? Color.black.opacity(0.70) : Color.white.opacity(0.88))
+                        .shadow(color: isLightTop ? .clear : Color.black.opacity(0.35), radius: 2, y: 1)
+                        .lineLimit(1)
                 }
-                .buttonStyle(SimDeckPressButtonStyle())
+                .padding(.horizontal, 16)
+                .padding(.top, 14)
+
+                Spacer(minLength: 6)
+
+                // Middle row: Metallic gold EMV/SIM chip + live local time badge
+                HStack(alignment: .center) {
+                    SimGoldChipView(width: 46, height: 33)
+
+                    Spacer()
+
+                    if let _ = CountryCardTheme.timeZone(forISO: resolvedISO) {
+                        TimelineView(.everyMinute) { ctx in
+                            if let timeStr = CountryCardTheme.localTimeString(forISO: resolvedISO, at: ctx.date) {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "clock")
+                                        .font(.system(size: 10, weight: .semibold))
+                                    Text(timeStr)
+                                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
+                                }
+                                .foregroundStyle(isLightTop ? Color.black.opacity(0.72) : Color.white.opacity(0.92))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .background(isLightTop ? Color.white.opacity(0.62) : Color.black.opacity(0.32))
+                                .clipShape(Capsule())
+                            }
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+
+                Spacer(minLength: 8)
+
+                // Bottom frosted glass dock (carrier icon, keep-alive, masked phone, cost pill, progress edge)
+                VStack(alignment: .leading, spacing: 7) {
+                    HStack(alignment: .center, spacing: 10) {
+                        CarrierIconView(
+                            iconURL: iconStore.iconURL(forKey: card.id.uuidString),
+                            size: 36,
+                            fallbackFlag: autoFlag.isEmpty ? nil : autoFlag,
+                            fallbackColors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green])
+                        )
+                        .shadow(color: Color.black.opacity(0.25), radius: 3, y: 1)
+
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(displayTitle)
+                                    .font(.subheadline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                if !autoFlag.isEmpty {
+                                    Text(autoFlag)
+                                        .font(.caption2)
+                                }
+                            }
+
+                            HStack(spacing: 5) {
+                                Text(displayCarrier)
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(Color.white.opacity(0.76))
+                                    .lineLimit(1)
+                                if let expiry = card.expiryDate, let days = card.daysUntilExpiry {
+                                    Text("·")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.white.opacity(0.45))
+                                    Text(days < 0 ? "已过期 \(-days) 天" : "剩 \(days) 天")
+                                        .font(.caption2.weight(.semibold).monospacedDigit())
+                                        .foregroundStyle(statusColor)
+                                        .lineLimit(1)
+                                    Text("(\(expiry.formatted(date: .numeric, time: .omitted)))")
+                                        .font(.system(size: 10).monospacedDigit())
+                                        .foregroundStyle(Color.white.opacity(0.55))
+                                        .lineLimit(1)
+                                } else {
+                                    Text("· 未设到期日")
+                                        .font(.caption2)
+                                        .foregroundStyle(Color.white.opacity(0.55))
+                                        .lineLimit(1)
+                                }
+                            }
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Button {
+                            onKeepAlive()
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "checkmark.shield.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("保号")
+                                    .font(.system(size: 11, weight: .semibold))
+                            }
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor.opacity(0.92))
+                            .clipShape(Capsule())
+                            .overlay(
+                                Capsule().stroke(Color.white.opacity(0.24), lineWidth: 0.6)
+                            )
+                        }
+                        .buttonStyle(SimDeckPressButtonStyle())
+                    }
+
+                    // Row 2: Phone + privacy toggle + bill/cycle pill
+                    HStack(spacing: 7) {
+                        if !displayPhone.isEmpty {
+                            Image(systemName: "phone.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(Color.white.opacity(0.65))
+                            Text(isPhoneMasked ? CountryCardTheme.maskPhoneNumber(displayPhone) : displayPhone)
+                                .font(.system(size: 12, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(Color.white.opacity(0.94))
+                                .lineLimit(1)
+                            Button {
+                                visualStore.togglePhoneMask(for: card.id)
+                            } label: {
+                                Image(systemName: isPhoneMasked ? "eye.slash" : "eye")
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.75))
+                                    .padding(4)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                        } else {
+                            Text("未填写号码")
+                                .font(.caption2)
+                                .foregroundStyle(Color.white.opacity(0.58))
+                        }
+
+                        Spacer(minLength: 6)
+
+                        if let billText = latestBillText {
+                            Text(billText)
+                                .font(.system(size: 10, weight: .bold).monospacedDigit())
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.cyan.opacity(0.32))
+                                .overlay(Capsule().stroke(Color.cyan.opacity(0.55), lineWidth: 0.6))
+                                .clipShape(Capsule())
+                        } else {
+                            Text("\(max(1, card.renewalCycleDays))天周期")
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                                .foregroundStyle(Color.white.opacity(0.86))
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(Color.white.opacity(0.14))
+                                .clipShape(Capsule())
+                        }
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.top, 10)
+                .padding(.bottom, 10)
+                .background(
+                    ZStack {
+                        LinearGradient(
+                            colors: [Color.black.opacity(0.36), Color.black.opacity(0.68)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                        Rectangle()
+                            .fill(.ultraThinMaterial)
+                            .opacity(0.45)
+                            .environment(\.colorScheme, .dark)
+                    }
+                )
+                .overlay(alignment: .top) {
+                    Rectangle()
+                        .fill(Color.white.opacity(0.14))
+                        .frame(height: 0.5)
+                }
+
+                // Bottom edge glowing keep-alive progress bar
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.16))
+                        if let days = card.daysUntilExpiry {
+                            Rectangle()
+                                .fill(
+                                    LinearGradient(
+                                        colors: [statusColor.opacity(0.85), statusColor],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
+                                .frame(width: max(days > 0 ? 10 : 0, geo.size.width * expiryProgress))
+                                .animation(.easeInOut(duration: 0.35), value: expiryProgress)
+                        }
+                    }
+                }
+                .frame(height: 4)
             }
         }
-        .padding(14)
-        .simDeckCard(
-            cornerRadius: 18,
-            borderColor: (card.daysUntilExpiry ?? 999) <= 7 ? statusColor.opacity(0.4) : nil,
-            borderWidth: (card.daysUntilExpiry ?? 999) <= 7 ? 1.2 : 0.75
+        .frame(height: cardHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(
+                    (card.daysUntilExpiry ?? 999) <= 7
+                        ? statusColor.opacity(0.75)
+                        : (isLightTop ? Color.black.opacity(0.10) : Color.white.opacity(0.20)),
+                    lineWidth: (card.daysUntilExpiry ?? 999) <= 7 ? 1.4 : 0.8
+                )
+        )
+        .shadow(
+            color: Color.black.opacity(colorScheme == .dark ? 0.42 : 0.16),
+            radius: 14,
+            x: 0,
+            y: 6
         )
     }
 }

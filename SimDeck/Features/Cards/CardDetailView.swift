@@ -14,6 +14,8 @@ struct CardDetailView: View {
     @State private var cycleDaysText: String = ""
     @State private var leadDaysText: String = ""
     @State private var showIconPicker = false
+    @State private var showAppearancePicker = false
+    @ObservedObject private var visualStore = CardVisualStore.shared
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -69,6 +71,17 @@ struct CardDetailView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "arrow.down.app")
                             Text(iconStore.iconURL(forKey: card.id.uuidString) == nil ? "从 App Store 获取" : "更换图标")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                }
+                LabeledContent("卡面样式") {
+                    Button {
+                        showAppearancePicker = true
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "photo.on.rectangle.angled")
+                            Text(visualStore.hasCustomBackground(for: card.id) ? "已设自定义图片" : (visualStore.themeOverride(for: card.id) != nil ? "已选预设主题" : "自动匹配"))
                                 .font(.caption.weight(.semibold))
                         }
                     }
@@ -254,6 +267,10 @@ struct CardDetailView: View {
                     )
                 }
             }
+        }
+        .sheet(isPresented: $showAppearancePicker) {
+            let iso = CountryCardTheme.resolveISO(countryCode: card.countryCode, phone: card.phoneNumber, iccid: card.iccid)
+            CardAppearanceSheet(cardID: card.id, cardTitle: card.nickname, resolvedISO: iso)
         }
         .sheet(isPresented: $showIconPicker) {
             AppStoreIconPickerSheet(
