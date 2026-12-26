@@ -70,38 +70,51 @@ private struct SimCardRow: View {
     let card: SimCardRecord
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(card.nickname)
-                    .font(.headline)
-                Spacer()
-                Text(card.kind.displayName)
-                    .font(.caption2)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .background(Color.accentColor.opacity(0.14))
-                    .clipShape(Capsule())
-            }
-            HStack(spacing: 8) {
-                Text(card.carrier.isEmpty ? "未知运营商" : card.carrier)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                if !card.phoneNumber.isEmpty {
-                    Text(card.phoneNumber)
+        HStack(spacing: 12) {
+            SimDeckIconBadge(
+                systemImage: "simcard.fill",
+                colors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green]),
+                size: 40
+            )
+            VStack(alignment: .leading, spacing: 5) {
+                HStack {
+                    Text(card.nickname)
+                        .font(.headline)
+                        .lineLimit(1)
+                    Spacer()
+                    Text(card.kind.displayName)
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12))
+                        .clipShape(Capsule())
+                }
+                HStack(spacing: 6) {
+                    Text(card.carrier.isEmpty ? "未知运营商" : card.carrier)
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
+                    if !card.phoneNumber.isEmpty {
+                        Text("· \(card.phoneNumber)")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
-            }
-            HStack {
-                Text(card.iccid.isEmpty ? "未填写 ICCID" : card.iccid)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.tertiary)
-                    .lineLimit(1)
-                Spacer()
-                if let days = card.daysUntilExpiry {
-                    Text(days < 0 ? "已过期 \(-days) 天" : "剩余 \(days) 天")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(days <= 7 ? .red : (days <= 30 ? .orange : .green))
+                HStack {
+                    Text(card.iccid.isEmpty ? "未填写 ICCID" : card.iccid)
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                    Spacer()
+                    if let days = card.daysUntilExpiry {
+                        let color: Color = days <= 7 ? .red : (days <= 30 ? .orange : .green)
+                        SimDeckStatusPill(
+                            title: days < 0 ? "已过期 \(-days) 天" : "剩余 \(days) 天",
+                            color: color,
+                            showDot: false
+                        )
+                    }
                 }
             }
         }

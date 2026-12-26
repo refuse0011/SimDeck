@@ -18,48 +18,53 @@ struct ReaderView: View {
     @State private var showVoWiFiConfig = false
     @State private var showNotifications = false
 
-    private let gridColumns = [
-        GridItem(.adaptive(minimum: 260, maximum: 420), spacing: 14)
-    ]
+    @Environment(\.horizontalSizeClass) private var sizeClass
+
+    private var gridColumns: [GridItem] {
+        if sizeClass == .regular {
+            return [GridItem(.adaptive(minimum: 270, maximum: 440), spacing: 12)]
+        }
+        return [GridItem(.flexible(), spacing: 12)]
+    }
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    readerHeaderCard
+                SimDeckAdaptiveContainer {
+                    VStack(alignment: .leading, spacing: 14) {
+                        readerHeaderCard
 
-                    if usbReader.connectedSlotName != nil {
-                        memorySummaryCard
-                        voWiFiStatusStrip
-                        profilesSection
-                    } else if !usbReader.slots.isEmpty {
-                        slotPickerCard
-                    }
+                        if usbReader.connectedSlotName != nil {
+                            voWiFiStatusStrip
+                            profilesSection
+                        } else if !usbReader.slots.isEmpty {
+                            slotPickerCard
+                        }
 
-                    if let err = usbReader.lastError {
-                        errorBanner(err)
-                    }
+                        if let err = usbReader.lastError {
+                            errorBanner(err)
+                        }
 
-                    if parsedLPA != nil || !lastScannedRaw.isEmpty {
-                        scannedLPACard
-                    }
+                        if parsedLPA != nil || !lastScannedRaw.isEmpty {
+                            scannedLPACard
+                        }
 
-                    if !usbReader.debugLogs.isEmpty {
-                        debugLogSection
-                    }
+                        if !usbReader.debugLogs.isEmpty {
+                            debugLogSection
+                        }
 
-                    bleSection
+                        bleSection
 
-                    if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
-                       let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
-                        Text("SimDeck v\(ver) (\(build))")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.top, 4)
+                        if let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                           let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
+                            Text("SimDeck v\(ver) (\(build))")
+                                .font(.caption2)
+                                .foregroundStyle(.tertiary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.top, 6)
+                        }
                     }
                 }
-                .padding()
             }
             .background(Color(.systemGroupedBackground))
             .navigationTitle("读卡器")
@@ -150,68 +155,104 @@ struct ReaderView: View {
     // MARK: - Header Card
 
     private var readerHeaderCard: some View {
-        HStack(spacing: 14) {
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color.accentColor.opacity(0.12))
-                .frame(width: 44, height: 44)
-                .overlay(
-                    Image(systemName: usbReader.connectedSlotName != nil ? "simcard.fill" : "cable.connector")
-                        .font(.title3)
-                        .foregroundStyle(Color.accentColor)
+        VStack(spacing: 12) {
+            HStack(spacing: 14) {
+                SimDeckIconBadge(
+                    systemImage: usbReader.connectedSlotName != nil ? "simcard.fill" : "cable.connector",
+                    colors: usbReader.connectedSlotName != nil ? [.blue, .cyan] : [.gray, .secondary],
+                    size: 46
                 )
 
-            VStack(alignment: .leading, spacing: 3) {
-                Text(usbReader.connectedSlotName ?? usbReader.slots.first?.name ?? "未检测到 USB 读卡器")
-                    .font(.headline)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(usbReader.connectedSlotName ?? usbReader.slots.first?.name ?? "未检测到 USB 读卡器")
+                        .font(.headline)
+                        .lineLimit(1)
 
-                if !usbReader.euiccInfo.eid.isEmpty {
-                    Button {
-                        showFullEID.toggle()
-                    } label: {
-                        Text("EID \(showFullEID ? usbReader.euiccInfo.eid : usbReader.euiccInfo.maskedEID)")
+                    if !usbReader.euiccInfo.eid.isEmpty {
+                        Button {
+                            showFullEID.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("EID \(showFullEID ? usbReader.euiccInfo.eid : usbReader.euiccInfo.maskedEID)")
+                                    .font(.caption.monospaced())
+                                    .lineLimit(showFullEID ? 2 : 1)
+                                Image(systemName: showFullEID ? "eye.slash" : "eye")
+                                    .font(.caption2)
+                            }
+                            .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    } else if let fallback = usbReader.fallbackICCID, !fallback.isEmpty {
+                        Text("ICCID \(fallback)")
                             .font(.caption.monospaced())
                             .foregroundStyle(.secondary)
+                    } else {
+                        Text(usbReader.statusMessage)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                }
+
+                Spacer(minLength: 6)
+
+                if usbReader.connectedSlotName != nil {
+                    Button {
+                        usbReader.disconnect()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(.red)
+                            .frame(width: 30, height: 30)
+                            .background(Color.red.opacity(0.12))
+                            .clipShape(Circle())
                     }
                     .buttonStyle(.plain)
-                } else if let fallback = usbReader.fallbackICCID, !fallback.isEmpty {
-                    Text("ICCID \(fallback)")
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
                 } else {
-                    Text(usbReader.statusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                    SimDeckStatusPill(
+                        title: usbReader.isSupportedBySigning ? "就绪" : "未授权",
+                        color: usbReader.isSupportedBySigning ? .green : .orange
+                    )
                 }
             }
 
-            Spacer()
-
             if usbReader.connectedSlotName != nil {
-                Button {
-                    usbReader.disconnect()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.bold))
-                        .foregroundStyle(.red)
-                        .frame(width: 30, height: 30)
-                        .background(Color.red.opacity(0.12))
-                        .clipShape(Circle())
+                Divider()
+                HStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "externaldrive.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color.accentColor)
+                        Text("可用空间")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Text(usbReader.euiccInfo.formattedFreeSpace)
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                    }
+                    .frame(maxWidth: .infinity)
+
+                    Divider()
+                        .frame(height: 18)
+                        .padding(.horizontal, 12)
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "memorychip.fill")
+                            .font(.caption)
+                            .foregroundStyle(.indigo)
+                        Text("RAM")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 4)
+                        Text(usbReader.euiccInfo.formattedRAM)
+                            .font(.subheadline.weight(.semibold).monospacedDigit())
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.plain)
-            } else {
-                Text(usbReader.isSupportedBySigning ? "就绪" : "未授权")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(usbReader.isSupportedBySigning ? .green : .orange)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background((usbReader.isSupportedBySigning ? Color.green : Color.orange).opacity(0.12))
-                    .clipShape(Capsule())
             }
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .simDeckCard()
     }
 
     // MARK: - Memory Summary Card
@@ -259,41 +300,44 @@ struct ReaderView: View {
 
     private var voWiFiStatusStrip: some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Image(systemName: "globe")
-                    .foregroundStyle(voWiFiManager.completedStageIndex >= 1 ? .green : Color.accentColor)
+            HStack(spacing: 10) {
+                SimDeckIconBadge(
+                    systemImage: "wifi",
+                    colors: voWiFiManager.imsRegistration != nil ? [.green, .mint] : (voWiFiManager.failedStage != nil ? [.red, .orange] : [.blue, .teal]),
+                    size: 36
+                )
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Wi-Fi 通话")
-                        .font(.subheadline.weight(.semibold))
+                    HStack(spacing: 6) {
+                        Text("Wi-Fi 通话")
+                            .font(.subheadline.weight(.semibold))
+                        if !voWiFiManager.isRunning {
+                            let isReady = voWiFiManager.imsRegistration != nil
+                            let isFailed = voWiFiManager.failedStage != nil
+                            SimDeckStatusPill(
+                                title: isReady ? "已就绪" : (voWiFiManager.completedStageIndex >= 1 ? "链路已通" : (isFailed ? "失败" : "待开启")),
+                                color: isReady || voWiFiManager.completedStageIndex >= 1 ? .green : (isFailed ? .red : .secondary)
+                            )
+                        }
+                    }
                     if let identity = usbReader.usimIdentity {
                         Text("PLMN \(identity.plmn) · \(voWiFiManager.effectiveEPDGHost(for: identity))")
-                            .font(.caption.monospaced())
+                            .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     } else if let plmn = usbReader.euiccInfo.activePLMN {
                         Text("PLMN \(plmn)")
-                            .font(.caption.monospaced())
+                            .font(.caption2.monospaced())
                             .foregroundStyle(.secondary)
                     } else {
                         Text(voWiFiManager.statusSummary)
-                            .font(.caption)
+                            .font(.caption2)
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
-                Spacer()
+                Spacer(minLength: 4)
                 if voWiFiManager.isRunning {
                     ProgressView().controlSize(.small)
-                } else {
-                    Text(voWiFiManager.completedStageIndex >= 1 ? "链路已通" : (voWiFiManager.failedStage != nil ? "探测失败" : "已读卡"))
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(
-                            voWiFiManager.completedStageIndex >= 1 ? .green :
-                            (voWiFiManager.failedStage != nil ? .red : .secondary)
-                        )
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
-                        .background(Color(.tertiarySystemFill))
-                        .clipShape(Capsule())
                 }
                 Menu {
                     Button {
@@ -308,7 +352,7 @@ struct ReaderView: View {
                     }
                 } label: {
                     Image(systemName: "ellipsis.circle")
-                        .font(.body)
+                        .font(.title3)
                         .foregroundStyle(.secondary)
                 }
                 Toggle("", isOn: Binding(
@@ -382,8 +426,11 @@ struct ReaderView: View {
             }
         }
         .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .simDeckCard(
+            cornerRadius: 18,
+            borderColor: voWiFiManager.imsRegistration != nil ? Color.green.opacity(0.35) : Color.primary.opacity(0.06),
+            borderWidth: voWiFiManager.imsRegistration != nil ? 1.2 : 0.75
+        )
     }
 
     // MARK: - Profile Grid
@@ -607,16 +654,29 @@ private struct ProfileTileView: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(profile.flagEmoji)
-                .font(.system(size: 32))
+            ZStack {
+                Circle()
+                    .fill(profile.isEnabled ? Color.green.opacity(0.10) : Color(.tertiarySystemFill))
+                    .frame(width: 44, height: 44)
+                Text(profile.flagEmoji)
+                    .font(.system(size: 25))
+            }
 
             VStack(alignment: .leading, spacing: 3) {
-                Text(profile.displayTitle)
-                    .font(.subheadline.weight(.semibold))
-                    .lineLimit(1)
+                HStack(spacing: 6) {
+                    Text(profile.displayTitle)
+                        .font(.subheadline.weight(.semibold))
+                        .lineLimit(1)
+                    if profile.isEnabled {
+                        Circle()
+                            .fill(.green)
+                            .frame(width: 6, height: 6)
+                    }
+                }
                 Text(profile.maskedICCID)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
                 if !profile.displaySubtitle.isEmpty {
                     Text(profile.displaySubtitle)
                         .font(.caption2)
@@ -637,13 +697,12 @@ private struct ProfileTileView: View {
             .labelsHidden()
             .disabled(isBusy)
         }
-        .padding(14)
-        .background(Color(.secondarySystemGroupedBackground))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .stroke(profile.isEnabled ? Color.accentColor : Color.clear, lineWidth: 1.5)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .simDeckCard(
+            cornerRadius: 18,
+            borderColor: profile.isEnabled ? Color.green.opacity(0.45) : Color.primary.opacity(0.06),
+            borderWidth: profile.isEnabled ? 1.4 : 0.75
         )
-        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: Color.black.opacity(0.04), radius: 6, x: 0, y: 2)
     }
 }

@@ -16,23 +16,32 @@ struct MessagesView: View {
         NavigationStack {
             List {
                 Section {
-                    HStack(spacing: 10) {
-                        Circle()
-                            .fill(isVoWiFiReady ? Color.green : Color.secondary.opacity(0.4))
-                            .frame(width: 9, height: 9)
+                    HStack(spacing: 12) {
+                        SimDeckIconBadge(
+                            systemImage: isVoWiFiReady ? "message.badge.waveform.fill" : "message.fill",
+                            colors: isVoWiFiReady ? [.green, .mint] : [.gray, .secondary],
+                            size: 38
+                        )
                         VStack(alignment: .leading, spacing: 2) {
-                            Text(isVoWiFiReady ? "VoWiFi 已就绪 · 可收发短信" : "VoWiFi 未连接")
-                                .font(.subheadline.weight(.medium))
+                            HStack(spacing: 6) {
+                                Text(isVoWiFiReady ? "VoWiFi 短信在线" : "VoWiFi 未连接")
+                                    .font(.subheadline.weight(.semibold))
+                                SimDeckStatusPill(
+                                    title: isVoWiFiReady ? "可收发" : "离线",
+                                    color: isVoWiFiReady ? .green : .secondary
+                                )
+                            }
                             Text(isVoWiFiReady
                                  ? (voWiFiManager.currentPhoneNumber.isEmpty
                                     ? "已开启 \(max(10, voWiFiManager.keepaliveSeconds))s 保活与 SMS over IP 监听"
-                                    : "当前监听号码：\(voWiFiManager.currentPhoneNumber)（\(max(10, voWiFiManager.keepaliveSeconds))s 保活）")
+                                    : "当前监听：\(voWiFiManager.currentPhoneNumber)（\(max(10, voWiFiManager.keepaliveSeconds))s 保活）")
                                  : "请先在「读卡器」页开启 Wi-Fi 通话开关")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(2)
                         }
                     }
-                    .padding(.vertical, 2)
+                    .padding(.vertical, 4)
                 }
 
                 Section {
@@ -54,30 +63,40 @@ struct MessagesView: View {
                                     smsStore: smsStore
                                 )
                             } label: {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    HStack {
-                                        Text(conv.peer)
-                                            .font(.headline)
-                                        Spacer()
-                                        Text(conv.latest.timestamp, style: .time)
-                                            .font(.caption)
+                                HStack(alignment: .top, spacing: 12) {
+                                    ZStack {
+                                        Circle()
+                                            .fill(Color.accentColor.opacity(0.12))
+                                            .frame(width: 42, height: 42)
+                                        Text(SMSMessage.flagFor(plmn: conv.plmn, number: conv.recipient))
+                                            .font(.title3)
+                                    }
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        HStack {
+                                            Text(conv.peer)
+                                                .font(.headline)
+                                                .lineLimit(1)
+                                            Spacer()
+                                            Text(conv.latest.timestamp, style: .time)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        if !conv.recipientDisplay.isEmpty {
+                                            Text("收信号码：\(conv.recipientDisplay)")
+                                                .font(.caption2.weight(.medium))
+                                                .foregroundStyle(.blue)
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(Color.blue.opacity(0.10))
+                                                .clipShape(Capsule())
+                                        }
+                                        Text(conv.latest.body)
+                                            .font(.subheadline)
                                             .foregroundStyle(.secondary)
+                                            .lineLimit(2)
                                     }
-                                    if !conv.recipientDisplay.isEmpty {
-                                        Text("收信号码：\(conv.recipientDisplay)")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(.blue)
-                                            .padding(.horizontal, 6)
-                                            .padding(.vertical, 2)
-                                            .background(Color.blue.opacity(0.10))
-                                            .clipShape(Capsule())
-                                    }
-                                    Text(conv.latest.body)
-                                        .font(.subheadline)
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(2)
                                 }
-                                .padding(.vertical, 2)
+                                .padding(.vertical, 4)
                             }
                             .swipeActions {
                                 Button(role: .destructive) {
@@ -229,7 +248,8 @@ private struct SMSThreadView: View {
                 .disabled(replyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || voWiFiManager.imsRegistration == nil)
             }
             .padding(.horizontal)
-            .padding(.vertical, 8)
+            .padding(.vertical, 10)
+            .background(.ultraThinMaterial)
         }
         .navigationTitle(peer)
         .navigationBarTitleDisplayMode(.inline)

@@ -48,18 +48,25 @@ struct VoWiFiView: View {
                             }
                         )
                     } label: {
-                        HStack {
+                        HStack(spacing: 8) {
                             Spacer()
                             if voWiFiManager.isRunning {
-                                ProgressView().padding(.trailing, 6)
+                                ProgressView().tint(.white)
                                 Text("点击立即停止")
+                                    .fontWeight(.semibold)
                             } else {
-                                Text(voWiFiManager.isEnabled ? "断开隧道" : "拉起 Wi-Fi 通话 (EAP-AKA + ESP)")
+                                Image(systemName: voWiFiManager.isEnabled ? "wifi.slash" : "wifi")
+                                Text(voWiFiManager.isEnabled ? "断开隧道" : "拉起 Wi-Fi 通话")
                                     .fontWeight(.semibold)
                             }
                             Spacer()
                         }
+                        .padding(.vertical, 4)
                     }
+                    .buttonStyle(.borderedProminent)
+                    .tint(voWiFiManager.isEnabled || voWiFiManager.isRunning ? .red : .accentColor)
+                    .listRowBackground(Color.clear)
+                    .listRowInsets(EdgeInsets(top: 6, leading: 16, bottom: 6, trailing: 16))
                     .disabled(!voWiFiManager.isEnabled && !voWiFiManager.isRunning && usbReader.usimIdentity == nil)
 
                     Text(voWiFiManager.statusSummary)
