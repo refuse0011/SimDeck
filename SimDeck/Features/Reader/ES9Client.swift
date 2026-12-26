@@ -320,19 +320,37 @@ final class ES9Client {
             let lock = NSLock()
             var done = false
             var buf = Data()
+            var expectedTotal: Int?
+            let sep = Data("\r\n\r\n".utf8)
             @Sendable func finish(_ r: Result<Data, Error>) {
                 lock.lock(); defer { lock.unlock() }
                 guard !done else { return }
                 done = true
                 cont.resume(with: r)
             }
-            q.asyncAfter(deadline: .now() + 15) {
+            q.asyncAfter(deadline: .now() + 30) {
                 if !buf.isEmpty { finish(.success(buf)) }
                 else { finish(.failure(ES9Error.invalidResponse("NW TLS 响应超时"))) }
             }
             @Sendable func readMore() {
                 conn.receive(minimumIncompleteLength: 1, maximumLength: 65536) { data, _, isComplete, err in
-                    if let data, !data.isEmpty { buf.append(data) }
+                    if let data, !data.isEmpty {
+                        buf.append(data)
+                        if expectedTotal == nil, let r = buf.range(of: sep),
+                           let hdr = String(data: buf.subdata(in: 0..<r.lowerBound), encoding: .utf8) {
+                            for line in hdr.components(separatedBy: "\r\n") {
+                                if line.lowercased().hasPrefix("content-length:"),
+                                   let val = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) {
+                                    expectedTotal = r.upperBound + val
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if let expectedTotal, buf.count >= expectedTotal {
+                        finish(.success(buf))
+                        return
+                    }
                     if isComplete || err != nil {
                         if !buf.isEmpty { finish(.success(buf)) }
                         else { finish(.failure(err ?? ES9Error.invalidResponse("NW TLS 空响应"))) }
