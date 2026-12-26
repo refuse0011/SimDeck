@@ -59,63 +59,12 @@ struct EUICCProfile: Identifiable, Equatable {
 }
 
 enum EUICCHelper {
-    // Prefix table sorted by longest-match priority (after "89")
-    private static let countryTable: [(prefix: String, flag: String, name: String)] = [
-        ("89852", "🇭🇰", "香港"),
-        ("89853", "🇲🇴", "澳门"),
-        ("89886", "🇹🇼", "台湾"),
-        ("89352", "🇱🇺", "卢森堡"),
-        ("89353", "🇮🇪", "爱尔兰"),
-        ("89358", "🇫🇮", "芬兰"),
-        ("89372", "🇪🇪", "爱沙尼亚"),
-        ("89380", "🇺🇦", "乌克兰"),
-        ("89420", "🇨🇿", "捷克"),
-        ("89971", "🇦🇪", "阿联酋"),
-        ("89972", "🇮🇱", "以色列"),
-        ("8986", "🇨🇳", "中国"),
-        ("8981", "🇯🇵", "日本"),
-        ("8982", "🇰🇷", "韩国"),
-        ("8944", "🇬🇧", "英国"),
-        ("8949", "🇩🇪", "德国"),
-        ("8933", "🇫🇷", "法国"),
-        ("8939", "🇮🇹", "意大利"),
-        ("8934", "🇪🇸", "西班牙"),
-        ("8931", "🇳🇱", "荷兰"),
-        ("8932", "🇧🇪", "比利时"),
-        ("8941", "🇨🇭", "瑞士"),
-        ("8943", "🇦🇹", "奥地利"),
-        ("8945", "🇩🇰", "丹麦"),
-        ("8946", "🇸🇪", "瑞典"),
-        ("8947", "🇳🇴", "挪威"),
-        ("8948", "🇵🇱", "波兰"),
-        ("8961", "🇦🇺", "澳大利亚"),
-        ("8962", "🇮🇩", "印度尼西亚"),
-        ("8963", "🇵🇭", "菲律宾"),
-        ("8964", "🇳🇿", "新西兰"),
-        ("8965", "🇸🇬", "新加坡"),
-        ("8966", "🇹🇭", "泰国"),
-        ("8960", "🇲🇾", "马来西亚"),
-        ("8984", "🇻🇳", "越南"),
-        ("8990", "🇹🇷", "土耳其"),
-        ("8991", "🇮🇳", "印度"),
-        ("8901", "🇺🇸", "美国"),
-        ("8902", "🇺🇸", "美国"),
-        ("891", "🇺🇸", "美国/加拿大"),
-        ("897", "🇷🇺", "俄罗斯"),
-    ]
-
     static func flagEmoji(forICCID iccid: String) -> String {
-        for entry in countryTable where iccid.hasPrefix(entry.prefix) {
-            return entry.flag
-        }
-        return "🌐"
+        CountryLookup.flag(forICCID: iccid)
     }
 
     static func countryName(forICCID iccid: String) -> String {
-        for entry in countryTable where iccid.hasPrefix(entry.prefix) {
-            return entry.name
-        }
-        return ""
+        CountryLookup.countryName(forICCID: iccid)
     }
 
     static func decodeICCID(_ data: Data) -> String {

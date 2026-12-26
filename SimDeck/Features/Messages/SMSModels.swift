@@ -59,13 +59,7 @@ struct SMSMessage: Identifiable, Codable, Equatable {
     }
 
     static func flagFor(plmn: String, number: String) -> String {
-        if plmn.hasPrefix("262") || number.hasPrefix("+49") { return "🇩🇪" }
-        if plmn.hasPrefix("234") || number.hasPrefix("+44") { return "🇬🇧" }
-        if plmn.hasPrefix("515") || number.hasPrefix("+63") { return "🇵🇭" }
-        if plmn.hasPrefix("460") || number.hasPrefix("+86") { return "🇨🇳" }
-        if plmn.hasPrefix("454") || number.hasPrefix("+852") { return "🇭🇰" }
-        if plmn.hasPrefix("310") || plmn.hasPrefix("311") || number.hasPrefix("+1") { return "🇺🇸" }
-        return "📱"
+        CountryLookup.flag(forPLMN: plmn, phoneNumber: number)
     }
 }
 
