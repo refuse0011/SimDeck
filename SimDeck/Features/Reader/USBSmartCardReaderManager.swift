@@ -698,15 +698,21 @@ final class USBSmartCardReaderManager: ObservableObject {
         guard let initSC = children.first(where: { $0.tag == 0xBF23 }) else {
             throw EUICCError.downloadFailed("BPP 缺少 InitialiseSecureChannel (BF23)")
         }
+        appendLog("   [BPP] 顶层段: " + children.map { String(format: "0x%X(%dB)", $0.tag, $0.end - $0.start) }.joined(separator: ", "))
 
         var dummyLogs: [String] = []
         var lastResult = Data()
 
         func sendSegment(_ seg: Data, label: String) async throws -> Data {
             dummyLogs.removeAll()
-            let r = try await sendES10(card: card, payload: seg, label: label, logs: &dummyLogs)
-            if !r.isEmpty { lastResult = r }
-            return r
+            do {
+                let r = try await sendES10(card: card, payload: seg, label: label, logs: &dummyLogs)
+                if !r.isEmpty { lastResult = r }
+                return r
+            } catch {
+                appendLog("   [BPP] \(label) 失败 (\(seg.count)B) head=\(hexPreview(seg, maxBytes: 12)): \(dummyLogs.joined(separator: " | "))")
+                throw error
+            }
         }
 
         // 1. BF36 header + BF23
@@ -951,7 +957,7 @@ final class USBSmartCardReaderManager: ObservableObject {
         label: String,
         logs: inout [String]
     ) async throws -> Data {
-        let maxChunk = 200
+        let maxChunk = 120 // Matches lpac default es10x_mss for broad eUICC compatibility
         var offset = 0
         var seq: UInt8 = 0
         var response = Data()
