@@ -1078,6 +1078,16 @@ final class USBSmartCardReaderManager: ObservableObject {
         }
     }
 
+    func clearDebugLogs() {
+        debugLogs = []
+    }
+
+    private func appendDebugLog(_ line: String) {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        debugLogs.append("[\(f.string(from: Date()))] \(line)")
+    }
+
     func sendNotification(_ record: EUICCNotificationRecord) async {
         guard let slotName = connectedSlotName else {
             lastError = "未连接读卡器"
@@ -1090,8 +1100,15 @@ final class USBSmartCardReaderManager: ObservableObject {
         activeNotificationID = record.id
         defer { activeNotificationID = nil }
 
+        es9Client.setLogHandler { [weak self] msg in
+            Task { @MainActor [weak self] in
+                self?.appendDebugLog(msg)
+            }
+        }
+        appendDebugLog("开始发送通知 #\(record.seqNumber) (\(record.operation.rawValue)) → \(record.address)")
+
         do {
-            let pendingTLV: Data = try await withCardSession(slotName: slotName) { card, _ in
+            let (pendingTLV, modeUsed): (Data, String) = try await withCardSession(slotName: slotName) { card, _ in
                 let sel = try await Self.transmit(card: card, cla: 0x00, ins: 0xA4, p1: 0x04, p2: 0x00, data: Self.isdrAID, le: nil)
                 guard sel.sw == 0x9000 || (sel.sw & 0xFF00) == 0x6100 else {
                     throw EUICCError.selectISDRFailed(sel.sw)
@@ -1105,7 +1122,7 @@ final class USBSmartCardReaderManager: ObservableObject {
                 if let root = nodes.first(where: { $0.tag == 0xBF2B }),
                    let listNode = root.children.first(where: { $0.tag == 0xA0 }),
                    let notifNode = listNode.children.first {
-                    return BERTLV.encode(tag: notifNode.tag, value: notifNode.value)
+                    return (BERTLV.encode(tag: notifNode.tag, value: notifNode.value), "BF2B(bySeq)")
                 }
 
                 // Fallback: fetch all pending notifications via BF2B 00 and locate matching seqNumber
@@ -1117,7 +1134,7 @@ final class USBSmartCardReaderManager: ObservableObject {
                     for notifNode in listAll.children {
                         if let seqNode = notifNode.deepFirst(tag: 0x80),
                            BERTLV.parseUnsignedInt(seqNode.value) == record.seqNumber {
-                            return BERTLV.encode(tag: notifNode.tag, value: notifNode.value)
+                            return (BERTLV.encode(tag: notifNode.tag, value: notifNode.value), "BF2B(all)")
                         }
                     }
                 }
@@ -1130,13 +1147,18 @@ final class USBSmartCardReaderManager: ObservableObject {
                 throw EUICCError.es10Error("卡内未找到通知 #\(record.seqNumber)")
             }
 
-            try await es9Client.handleNotification(smdpHost: record.address, pendingNotification: pendingTLV)
+            appendDebugLog("已取出通知 #\(record.seqNumber) 载荷 \(pendingTLV.count)B（\(modeUsed)）")
+            try await es9Client.handleNotification(smdpHost: record.address, pendingNotification: pendingTLV) { [weak self] msg in
+                Task { @MainActor [weak self] in
+                    self?.appendDebugLog(msg)
+                }
+            }
             if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
                 notifications[idx].status = .sent
                 notifications[idx].lastError = nil
                 saveNotificationsToStorage()
             }
-            debugLogs.append("✅ 通知 #\(record.seqNumber) (\(record.operation.rawValue)) 已发给 \(record.address)")
+            appendDebugLog("✅ 通知 #\(record.seqNumber) (\(record.operation.rawValue)) 已发给 \(record.address)")
         } catch {
             if let idx = notifications.firstIndex(where: { $0.id == record.id }) {
                 let msg = error.localizedDescription
@@ -1145,7 +1167,7 @@ final class USBSmartCardReaderManager: ObservableObject {
                 saveNotificationsToStorage()
             }
             lastError = "发送通知 #\(record.seqNumber) 失败：\(error.localizedDescription)"
-            debugLogs.append("❌ 发送通知 #\(record.seqNumber) 失败：\(error.localizedDescription)")
+            appendDebugLog("❌ 发送通知 #\(record.seqNumber) 失败：\(error.localizedDescription)")
         }
     }
 

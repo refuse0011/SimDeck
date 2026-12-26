@@ -523,7 +523,24 @@ struct ReaderView: View {
 
     private var debugLogSection: some View {
         DisclosureGroup("APDU 诊断日志（\(usbReader.debugLogs.count)）", isExpanded: $showDebugLog) {
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    Button {
+                        UIPasteboard.general.string = usbReader.debugLogs.joined(separator: "\n")
+                    } label: {
+                        Label("复制日志", systemImage: "doc.on.doc")
+                            .font(.caption.weight(.medium))
+                    }
+                    Button(role: .destructive) {
+                        usbReader.clearDebugLogs()
+                    } label: {
+                        Label("清空", systemImage: "trash")
+                            .font(.caption)
+                    }
+                    Spacer()
+                }
+                .padding(.top, 4)
+
                 ForEach(Array(usbReader.debugLogs.enumerated()), id: \.offset) { _, line in
                     Text(line)
                         .font(.caption2.monospaced())
@@ -532,7 +549,7 @@ struct ReaderView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
-            .padding(.top, 6)
+            .padding(.top, 4)
         }
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground))

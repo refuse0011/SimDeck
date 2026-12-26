@@ -41,27 +41,49 @@ struct ES9GetBPPResponse {
     let boundProfilePackage: Data
 }
 
-private final class ES9SessionDelegate: NSObject, URLSessionDelegate {
-    func urlSession(
-        _ session: URLSession,
-        didReceive challenge: URLAuthenticationChallenge,
+private final class ES9SessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate {
+    var logHandler: ((String) -> Void)?
+
+    private func handleChallenge(
+        _ challenge: URLAuthenticationChallenge,
         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
+        let method = challenge.protectionSpace.authenticationMethod
+        let host = challenge.protectionSpace.host
+        logHandler?("ES9 TLS challenge: host=\(host) method=\(method)")
         // GSMA SM-DP+ servers often present certificates signed by the GSMA RSP CI rather than
         // a public web CA in the iOS system trust store. SGP.22 performs hardware certificate
         // verification inside the eUICC during authentication/download; notifications are already
         // eUICC-signed payloads.
-        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+        if method == NSURLAuthenticationMethodServerTrust,
            let trust = challenge.protectionSpace.serverTrust {
             completionHandler(.useCredential, URLCredential(trust: trust))
             return
         }
         completionHandler(.performDefaultHandling, nil)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        handleChallenge(challenge, completionHandler: completionHandler)
+    }
 }
 
 final class ES9Client {
     private let session: URLSession
+    private let delegate = ES9SessionDelegate()
 
     init(session: URLSession? = nil) {
         if let session {
@@ -69,8 +91,13 @@ final class ES9Client {
         } else {
             let config = URLSessionConfiguration.ephemeral
             config.timeoutIntervalForRequest = 30
-            self.session = URLSession(configuration: config, delegate: ES9SessionDelegate(), delegateQueue: nil)
+            config.tlsMinimumSupportedProtocolVersion = .TLSv12
+            self.session = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
         }
+    }
+
+    func setLogHandler(_ handler: ((String) -> Void)?) {
+        delegate.logHandler = handler
     }
 
     func initiateAuthentication(
@@ -152,7 +179,8 @@ final class ES9Client {
 
     func handleNotification(
         smdpHost: String,
-        pendingNotification: Data
+        pendingNotification: Data,
+        log: ((String) -> Void)? = nil
     ) async throws {
         let cleanHost = smdpHost
             .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -176,10 +204,27 @@ final class ES9Client {
         request.setValue("gsma/rsp/v2.2.0", forHTTPHeaderField: "X-Admin-Protocol")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
 
-        let (data, response) = try await session.data(for: request)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let text = String(data: data.prefix(256), encoding: .utf8) ?? ""
-            throw ES9Error.httpError(http.statusCode, text)
+        log?("ES9 POST \(urlString) (pendingNotification=\(pendingNotification.count)B)")
+        let (data, response): (Data, URLResponse)
+        do {
+            (data, response) = try await session.data(for: request)
+        } catch {
+            let ns = error as NSError
+            let under = (ns.userInfo[NSUnderlyingErrorKey] as? NSError)
+            let cfCode = ns.userInfo["_kCFStreamErrorCodeKey"] ?? under?.userInfo["_kCFStreamErrorCodeKey"] ?? "nil"
+            let cfDomain = ns.userInfo["_kCFStreamErrorDomainKey"] ?? under?.userInfo["_kCFStreamErrorDomainKey"] ?? "nil"
+            log?("ES9 ERR domain=\(ns.domain) code=\(ns.code) cfDomain=\(cfDomain) cfCode=\(cfCode) desc=\(ns.localizedDescription)")
+            if let under {
+                log?("ES9 UNDERLYING domain=\(under.domain) code=\(under.code) desc=\(under.localizedDescription)")
+            }
+            throw error
+        }
+        if let http = response as? HTTPURLResponse {
+            let preview = String(data: data.prefix(240), encoding: .utf8) ?? ""
+            log?("ES9 HTTP \(http.statusCode) bodyLen=\(data.count) \(preview)")
+            if !(200...299).contains(http.statusCode) {
+                throw ES9Error.httpError(http.statusCode, preview)
+            }
         }
     }
 
