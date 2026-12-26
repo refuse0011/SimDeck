@@ -171,6 +171,8 @@ final class IMSClient: @unchecked Sendable {
     private var activeIncomingInviteHeaders: [String: String]?
     private var activeCallProbeIndex: Int = 0
     private var activeCallAutoProbeEnabled: Bool = false
+    private var activeCallDTMFPT: UInt8 = 101
+    private var activeCallDTMFRate: Int = 8000
     private var rtpTxCount: Int = 0
     private var rtpRxCount: Int = 0
 
@@ -810,6 +812,15 @@ final class IMSClient: @unchecked Sendable {
         rtpEngine.setSpeaker(enabled)
     }
 
+    func sendDTMF(_ digit: Character) {
+        let info: (pt: UInt8, rate: Int, connected: Bool) = withCallLock {
+            (activeCallDTMFPT, activeCallDTMFRate, activeCallConnected)
+        }
+        guard info.connected else { return }
+        log("🔢 发送 DTMF: \(digit) (PT=\(info.pt), \(info.rate)Hz)")
+        rtpEngine.sendDTMF(digit, payloadType: info.pt, clockRate: info.rate)
+    }
+
     /// Initiates an outgoing VoWiFi voice call (SIP INVITE + SDP AMR-WB/AMR/G.711 with 488 auto-probe).
     func makeCall(to destination: String) async throws {
         try await sendInvite(to: destination, probeIndex: 0)
@@ -880,6 +891,8 @@ final class IMSClient: @unchecked Sendable {
             activeCallRemoteIP = ""
             activeCallRemoteRTPPort = 0
             activeCallCodec = .defaultPCMU
+            activeCallDTMFPT = 101
+            activeCallDTMFRate = (profile == .avpfOA0) ? 16000 : 8000
             activeCallLocalRTPPort = rtpPort
             activeCallCSeq = 1
             activeCallBranch = newBranch
@@ -1058,37 +1071,56 @@ final class IMSClient: @unchecked Sendable {
             lines.append("")
             try? await sendSIPDatagram(Data(lines.joined(separator: "\r\n").utf8), label: "SIP CANCEL")
             log("📞 已发送 CANCEL 取消呼叫")
+            // Keep dialog briefly to ACK the expected 487 Request Terminated (prevents 3x SBC retransmits)
+            clearCallState(keepFor487: true)
+            cb?(.ended("已挂断"))
+            return
         }
 
         clearCallState()
         cb?(.ended("已挂断"))
     }
 
-    private func clearCallState() {
+    private func clearCallState(keepFor487: Bool = false) {
         rtpEngine.stop()
-        let stats: (tx: Int, rx: Int, hadCall: Bool) = withCallLock {
+        let stats: (tx: Int, rx: Int, hadCall: Bool, cancelledID: String?) = withCallLock {
             let had = (activeCallID != nil)
             let tx = rtpTxCount
             let rx = rtpRxCount
+            let cancelledID = keepFor487 ? activeCallID : nil
             rtpTxCount = 0
             rtpRxCount = 0
-            activeCallID = nil
-            activeCallFromTag = ""
-            activeCallToTag = nil
-            activeCallFromHeader = ""
-            activeCallToHeader = ""
-            activeCallRemoteTarget = ""
+            if !keepFor487 {
+                activeCallID = nil
+                activeCallFromTag = ""
+                activeCallToTag = nil
+                activeCallFromHeader = ""
+                activeCallToHeader = ""
+                activeCallRemoteTarget = ""
+                activeCallRecordRoute = nil
+            }
             activeCallRemoteIP = ""
             activeCallRemoteRTPPort = 0
             activeCallLocalRTPPort = 0
             activeCallConnected = false
             activeCallIsIncoming = false
-            activeCallRecordRoute = nil
             activeIncomingInviteHeaders = nil
-            return (tx, rx, had)
+            activeCallAutoProbeEnabled = false
+            return (tx, rx, had, cancelledID)
         }
         if stats.hadCall && (stats.tx > 0 || stats.rx > 0) {
             log("   [RTP 统计] 发送=\(stats.tx) 包, 接收=\(stats.rx) 包")
+        }
+        if let cid = stats.cancelledID {
+            Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard let self else { return }
+                self.withCallLock {
+                    if self.activeCallID == cid && !self.activeCallConnected {
+                        self.activeCallID = nil
+                    }
+                }
+            }
         }
     }
 
@@ -1212,7 +1244,7 @@ final class IMSClient: @unchecked Sendable {
         return lines.joined(separator: "\r\n")
     }
 
-    private func parseSDP(_ sdp: String) -> (ip: String, port: UInt16, codec: VoWiFiAudioCodec)? {
+    private func parseSDP(_ sdp: String) -> (ip: String, port: UInt16, codec: VoWiFiAudioCodec, dtmfPT: UInt8, dtmfRate: Int)? {
         var sessionIP: String?
         var mediaIP: String?
         var audioPort: UInt16 = 0
@@ -1282,7 +1314,19 @@ final class IMSClient: @unchecked Sendable {
         let candidates = offeredPTs.compactMap { makeCodec(pt: $0) }
         let priority: [VoWiFiCodecKind] = [.amrWB, .amrNB, .pcma, .pcmu]
         let chosen = priority.compactMap { kind in candidates.first(where: { $0.kind == kind }) }.first ?? .defaultPCMU
-        return (ip, audioPort, chosen)
+
+        var dtmfPT: UInt8 = 101
+        var dtmfRate: Int = 8000
+        for pt in offeredPTs {
+            if let map = rtpmap[pt], map.hasPrefix("TELEPHONE-EVENT/") {
+                dtmfPT = pt
+                if let rStr = map.split(separator: "/").last, let r = Int(rStr) {
+                    dtmfRate = r
+                }
+                break
+            }
+        }
+        return (ip, audioPort, chosen, dtmfPT, dtmfRate)
     }
 
     /// Sends an SMS over IP (3GPP TS 24.011 RP-DATA wrapping TS 23.040 SMS-SUBMIT).
@@ -1689,11 +1733,12 @@ final class IMSClient: @unchecked Sendable {
             activeCallRecordRoute = rr
         }
 
-        let sdpText = String(data: bodyData, encoding: .utf8) ?? ""
-        if !sdpText.isEmpty, let parsedSDP = parseSDP(sdpText) {
+        if let sdpText = String(data: bodyData, encoding: .utf8), !sdpText.isEmpty, let parsedSDP = parseSDP(sdpText) {
             activeCallRemoteIP = parsedSDP.ip
             activeCallRemoteRTPPort = parsedSDP.port
             activeCallCodec = parsedSDP.codec
+            activeCallDTMFPT = parsedSDP.dtmfPT
+            activeCallDTMFRate = parsedSDP.dtmfRate
         }
         let remoteIP = activeCallRemoteIP
         let remotePort = activeCallRemoteRTPPort

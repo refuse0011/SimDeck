@@ -455,6 +455,10 @@ final class VoWiFiManager: ObservableObject {
         activeIMSClient?.setCallSpeaker(isCallSpeaker)
     }
 
+    func sendDTMF(_ digit: Character) {
+        activeIMSClient?.sendDTMF(digit)
+    }
+
     func clearCallHistory() {
         callHistory = []
         UserDefaults.standard.removeObject(forKey: callHistoryKey)

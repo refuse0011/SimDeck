@@ -117,6 +117,58 @@ final class G711RTPEngine: @unchecked Sendable {
         try? session.overrideOutputAudioPort(enabled ? .speaker : .none)
     }
 
+    /// Sends an RFC 4733 telephone-event DTMF digit (0-9, *, #) on the active RTP stream.
+    func sendDTMF(_ digit: Character, payloadType: UInt8 = 101, clockRate: Int = 8000) {
+        let event: UInt8
+        switch digit {
+        case "0": event = 0
+        case "1": event = 1
+        case "2": event = 2
+        case "3": event = 3
+        case "4": event = 4
+        case "5": event = 5
+        case "6": event = 6
+        case "7": event = 7
+        case "8": event = 8
+        case "9": event = 9
+        case "*": event = 10
+        case "#": event = 11
+        default: return
+        }
+
+        let step = UInt16(max(160, clockRate / 50)) // 20ms in clockRate ticks
+        let volume: UInt8 = 10 // -10 dBm0
+
+        lock.lock()
+        guard isRunning, let cb = onOutboundRTP else {
+            lock.unlock()
+            return
+        }
+        let eventTS = timestamp
+        var packets: [Data] = []
+        // 6 ongoing packets (120ms) + 3 redundant end-of-event packets (RFC 4733 §2.5.1.1)
+        for i in 1...6 {
+            let dur = step &* UInt16(i)
+            let payload = Data([event, volume & 0x3F, UInt8(dur >> 8), UInt8(dur & 0xFF)])
+            packets.append(buildRTPPacketRaw(payload: payload, pt: payloadType, marker: i == 1, ts: eventTS))
+        }
+        let finalDur = step &* 7
+        for _ in 0..<3 {
+            let payload = Data([event, 0x80 | (volume & 0x3F), UInt8(finalDur >> 8), UInt8(finalDur & 0xFF)])
+            packets.append(buildRTPPacketRaw(payload: payload, pt: payloadType, marker: false, ts: eventTS))
+        }
+        lock.unlock()
+
+        DispatchQueue.global(qos: .userInteractive).async {
+            for (idx, pkt) in packets.enumerated() {
+                cb(pkt)
+                if idx < 6 {
+                    Thread.sleep(forTimeInterval: 0.02)
+                }
+            }
+        }
+    }
+
     func playInboundRTP(_ rtpPacket: Data) {
         guard rtpPacket.count > 12 else { return }
         let b = [UInt8](rtpPacket)
@@ -304,17 +356,21 @@ final class G711RTPEngine: @unchecked Sendable {
     }
 
     private func buildRTPPacket(payload: Data, pt: UInt8, sampleStep: UInt32) -> Data {
-        seq &+= 1
         timestamp &+= sampleStep
+        return buildRTPPacketRaw(payload: payload, pt: pt, marker: false, ts: timestamp)
+    }
+
+    private func buildRTPPacketRaw(payload: Data, pt: UInt8, marker: Bool, ts: UInt32) -> Data {
+        seq &+= 1
         var pkt = Data(capacity: 12 + payload.count)
         pkt.append(0x80) // V=2
-        pkt.append(pt & 0x7F)
+        pkt.append((marker ? 0x80 : 0x00) | (pt & 0x7F))
         pkt.append(UInt8(seq >> 8))
         pkt.append(UInt8(seq & 0xFF))
-        pkt.append(UInt8((timestamp >> 24) & 0xFF))
-        pkt.append(UInt8((timestamp >> 16) & 0xFF))
-        pkt.append(UInt8((timestamp >> 8) & 0xFF))
-        pkt.append(UInt8(timestamp & 0xFF))
+        pkt.append(UInt8((ts >> 24) & 0xFF))
+        pkt.append(UInt8((ts >> 16) & 0xFF))
+        pkt.append(UInt8((ts >> 8) & 0xFF))
+        pkt.append(UInt8(ts & 0xFF))
         pkt.append(UInt8((ssrc >> 24) & 0xFF))
         pkt.append(UInt8((ssrc >> 16) & 0xFF))
         pkt.append(UInt8((ssrc >> 8) & 0xFF))

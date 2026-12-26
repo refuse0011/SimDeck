@@ -7,6 +7,8 @@ struct PhoneView: View {
     @State private var dialedNumber: String = ""
     @State private var now: Date = Date()
     @State private var showCallLogs: Bool = true
+    @State private var showInCallDTMF: Bool = false
+    @State private var dtmfInput: String = ""
     private let timer = Timer.publish(every: 1, on: .main, in: .common).autoconnect()
 
     private let keypadRows: [[(digit: String, letters: String)]] = [
@@ -56,6 +58,12 @@ struct PhoneView: View {
             .onReceive(timer) { tick in
                 if case .connected = voWiFiManager.callState {
                     now = tick
+                }
+            }
+            .onChange(of: voWiFiManager.callState.isActive) { _, active in
+                if !active {
+                    showInCallDTMF = false
+                    dtmfInput = ""
                 }
             }
         }
@@ -136,13 +144,23 @@ struct PhoneView: View {
                     .foregroundStyle(.secondary)
             }
 
-            HStack(spacing: 20) {
+            HStack(spacing: 16) {
                 callControlButton(
                     icon: voWiFiManager.isCallMuted ? "mic.slash.fill" : "mic.fill",
                     label: "静音",
                     active: voWiFiManager.isCallMuted
                 ) {
                     voWiFiManager.toggleMute()
+                }
+
+                callControlButton(
+                    icon: "circle.grid.3x3.fill",
+                    label: "按键",
+                    active: showInCallDTMF
+                ) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        showInCallDTMF.toggle()
+                    }
                 }
 
                 callControlButton(
@@ -159,7 +177,7 @@ struct PhoneView: View {
                     VStack(spacing: 6) {
                         Circle()
                             .fill(Color.red)
-                            .frame(width: 58, height: 58)
+                            .frame(width: 56, height: 56)
                             .overlay(
                                 Image(systemName: "phone.down.fill")
                                     .font(.title3)
@@ -171,6 +189,38 @@ struct PhoneView: View {
                     }
                 }
                 .buttonStyle(.plain)
+            }
+
+            if showInCallDTMF {
+                VStack(spacing: 10) {
+                    if !dtmfInput.isEmpty {
+                        Text(dtmfInput)
+                            .font(.headline.monospacedDigit())
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                            .truncationMode(.head)
+                    }
+                    ForEach(0..<keypadRows.count, id: \.self) { rowIdx in
+                        HStack(spacing: 14) {
+                            ForEach(keypadRows[rowIdx], id: \.digit) { key in
+                                Button {
+                                    if let ch = key.digit.first {
+                                        dtmfInput.append(ch)
+                                        voWiFiManager.sendDTMF(ch)
+                                    }
+                                } label: {
+                                    Text(key.digit)
+                                        .font(.title3.weight(.medium))
+                                        .frame(width: 52, height: 52)
+                                        .background(Color(.tertiarySystemFill))
+                                        .clipShape(Circle())
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .padding(.top, 6)
             }
         }
         .frame(maxWidth: .infinity)
