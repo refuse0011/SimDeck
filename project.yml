@@ -13,8 +13,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1,2"
     SUPPORTS_MACCATALYST: NO
     IPHONEOS_DEPLOYMENT_TARGET: "17.0"
-    MARKETING_VERSION: "0.15.1"
-    CURRENT_PROJECT_VERSION: "70"
+    MARKETING_VERSION: "0.16.0"
+    CURRENT_PROJECT_VERSION: "71"
 
 targets:
   SimDeck:
@@ -25,6 +25,10 @@ targets:
       - path: SimDeck
         excludes:
           - "**/*.md"
+          - "Vendor/**"
+    dependencies:
+      - target: OpenCoreAMR
+      - target: VoAMRWBEnc
     info:
       path: SimDeck/Resources/Info.plist
       properties:
@@ -67,5 +71,62 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: SimDeck/Resources/Info.plist
+        SWIFT_OBJC_BRIDGING_HEADER: SimDeck/Resources/SimDeck-Bridging-Header.h
+        HEADER_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/amrnb
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/amrwb
+          - $(SRCROOT)/SimDeck/Vendor/AMR/vo-amrwbenc
     scheme:
       testTargets: []
+
+  OpenCoreAMR:
+    type: library.static
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SimDeck/Vendor/AMR/opencore-amr
+        excludes:
+          - "**/*.md"
+    settings:
+      base:
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        SKIP_INSTALL: YES
+        CLANG_CXX_LANGUAGE_STANDARD: "c++14"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/oscl
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/amrnb
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/amrwb
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/opencore/codecs_v2/audio/gsm_amr/amr_nb/dec/src
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/opencore/codecs_v2/audio/gsm_amr/amr_nb/dec/include
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/opencore/codecs_v2/audio/gsm_amr/amr_nb/enc/src
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/opencore/codecs_v2/audio/gsm_amr/amr_nb/common/include
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/opencore/codecs_v2/audio/gsm_amr/amr_wb/dec/src
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/opencore/codecs_v2/audio/gsm_amr/amr_wb/dec/include
+          - $(SRCROOT)/SimDeck/Vendor/AMR/opencore-amr/opencore/codecs_v2/audio/gsm_amr/common/dec/include
+
+  VoAMRWBEnc:
+    type: library.static
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: SimDeck/Vendor/AMR/vo-amrwbenc
+        excludes:
+          - "**/*.md"
+    settings:
+      base:
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        SKIP_INSTALL: YES
+        GCC_C_LANGUAGE_STANDARD: "c99"
+        GCC_WARN_INHIBIT_ALL_WARNINGS: YES
+        OTHER_CFLAGS:
+          - $(inherited)
+          - -include
+          - $(SRCROOT)/SimDeck/Vendor/AMR/vo_amrwbenc_prefix.h
+        HEADER_SEARCH_PATHS:
+          - $(SRCROOT)/SimDeck/Vendor/AMR/vo-amrwbenc
+          - $(SRCROOT)/SimDeck/Vendor/AMR/vo-amrwbenc/amrwbenc/inc
+          - $(SRCROOT)/SimDeck/Vendor/AMR/vo-amrwbenc/common/include

@@ -1,7 +1,9 @@
 import Foundation
 import AVFoundation
 
-/// Zero-dependency real-time ITU-T G.711 (PCMU/PCMA) + RFC 3550 RTP audio engine for VoWiFi calls.
+/// Real-time VoWiFi RTP audio engine supporting AMR-WB (16kHz), AMR-NB (8kHz), and G.711 (PCMU/PCMA, 8kHz).
+/// Uses vendored Apache 2.0 `opencore-amr` (AMR-NB enc/dec + AMR-WB dec) and `vo-amrwbenc` (AMR-WB enc)
+/// with RFC 4867 octet-aligned and bandwidth-efficient RTP packetization.
 final class G711RTPEngine: @unchecked Sendable {
     private var engine: AVAudioEngine?
     private var player: AVAudioPlayerNode?
@@ -11,28 +13,47 @@ final class G711RTPEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var isRunning = false
     private var isMuted = false
-    private var payloadType: UInt8 = 0 // 0 = PCMU, 8 = PCMA
+    private var codec: VoWiFiAudioCodec = .defaultPCMU
     private var seq: UInt16 = UInt16.random(in: 1...50000)
     private var timestamp: UInt32 = UInt32.random(in: 1...1_000_000)
     private let ssrc: UInt32 = UInt32.random(in: 1...UInt32.max)
     private var outboundAccumulator: [Int16] = []
     private var onOutboundRTP: ((Data) -> Void)?
 
-    func start(payloadType: UInt8, onOutboundRTP: @escaping @Sendable (Data) -> Void) {
+    private var amrNBEnc: UnsafeMutableRawPointer?
+    private var amrNBDec: UnsafeMutableRawPointer?
+    private var amrWBEnc: UnsafeMutableRawPointer?
+    private var amrWBDec: UnsafeMutableRawPointer?
+
+    // Speech bit counts per Frame Type (RFC 4867 / 3GPP TS 26.101 & TS 26.201)
+    private static let amrNBBits: [Int] = [95, 103, 118, 134, 148, 159, 204, 244, 39]
+    private static let amrWBBits: [Int] = [132, 177, 253, 285, 317, 365, 397, 461, 477, 40]
+
+    func start(codec: VoWiFiAudioCodec, onOutboundRTP: @escaping @Sendable (Data) -> Void) {
         lock.lock()
         guard !isRunning else {
             lock.unlock()
             return
         }
-        self.payloadType = (payloadType == 8) ? 8 : 0
+        self.codec = codec
         self.onOutboundRTP = onOutboundRTP
         self.outboundAccumulator.removeAll(keepingCapacity: true)
+        switch codec.kind {
+        case .amrNB:
+            amrNBEnc = Encoder_Interface_init(0)
+            amrNBDec = Decoder_Interface_init()
+        case .amrWB:
+            amrWBEnc = E_IF_init()
+            amrWBDec = D_IF_init()
+        case .pcma, .pcmu:
+            break
+        }
         self.isRunning = true
         lock.unlock()
 
-        // Pause silent background keepalive while the call owns the audio session
         BackgroundKeepAlive.shared.stop()
 
+        let sampleRate = codec.kind.sampleRate
         let session = AVAudioSession.sharedInstance()
         do {
             try session.setCategory(
@@ -40,7 +61,7 @@ final class G711RTPEngine: @unchecked Sendable {
                 mode: .voiceChat,
                 options: [.allowBluetooth, .defaultToSpeaker]
             )
-            try session.setPreferredSampleRate(8000)
+            try session.setPreferredSampleRate(sampleRate)
             try session.setPreferredIOBufferDuration(0.02)
             try session.setActive(true)
         } catch {
@@ -52,8 +73,8 @@ final class G711RTPEngine: @unchecked Sendable {
         let player = AVAudioPlayerNode()
         engine.attach(player)
 
-        guard let rtpPCMFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 8000, channels: 1, interleaved: false),
-              let int16Format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 8000, channels: 1, interleaved: false) else {
+        guard let rtpPCMFormat = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: sampleRate, channels: 1, interleaved: false),
+              let int16Format = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: sampleRate, channels: 1, interleaved: false) else {
             stop()
             return
         }
@@ -99,12 +120,10 @@ final class G711RTPEngine: @unchecked Sendable {
     func playInboundRTP(_ rtpPacket: Data) {
         guard rtpPacket.count > 12 else { return }
         let b = [UInt8](rtpPacket)
-        let v = (b[0] >> 6) & 0x03
-        guard v == 2 else { return }
+        guard ((b[0] >> 6) & 0x03) == 2 else { return }
         let cc = Int(b[0] & 0x0F)
         let hasExt = (b[0] & 0x10) != 0
         let pt = b[1] & 0x7F
-        guard pt == 0 || pt == 8 else { return } // PCMU or PCMA
 
         var headerLen = 12 + cc * 4
         if hasExt, rtpPacket.count >= headerLen + 4 {
@@ -118,17 +137,53 @@ final class G711RTPEngine: @unchecked Sendable {
         let running = isRunning
         let p = player
         let fmt = playbackFormat
+        let activeCodec = codec
+        let nbDec = amrNBDec
+        let wbDec = amrWBDec
         lock.unlock()
         guard running, let p, let fmt else { return }
 
-        guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(payload.count)),
-              let ch = pcm.floatChannelData?[0] else { return }
-        pcm.frameLength = AVAudioFrameCount(payload.count)
-        for i in 0..<payload.count {
-            let sample = (pt == 8) ? Self.alawToLinear(payload[i]) : Self.ulawToLinear(payload[i])
-            ch[i] = Float(sample) / 32768.0
+        var decodedChunks: [[Int16]] = []
+        if pt == 0 || pt == 8 {
+            var samples = [Int16](repeating: 0, count: payload.count)
+            for i in 0..<payload.count {
+                samples[i] = (pt == 8) ? Self.alawToLinear(payload[i]) : Self.ulawToLinear(payload[i])
+            }
+            decodedChunks.append(samples)
+        } else if pt == activeCodec.payloadType && (activeCodec.kind == .amrNB || activeCodec.kind == .amrWB) {
+            let isWB = (activeCodec.kind == .amrWB)
+            let frames = Self.unpackRFC4867(payload: payload, isWideband: isWB, octetAligned: activeCodec.octetAligned)
+            for frame in frames where !frame.isEmpty {
+                var outPCM = [Int16](repeating: 0, count: isWB ? 320 : 160)
+                if isWB, let wbDec {
+                    frame.withUnsafeBufferPointer { inPtr in
+                        outPCM.withUnsafeMutableBufferPointer { outPtr in
+                            D_IF_decode(wbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
+                        }
+                    }
+                    decodedChunks.append(outPCM)
+                } else if !isWB, let nbDec {
+                    frame.withUnsafeBufferPointer { inPtr in
+                        outPCM.withUnsafeMutableBufferPointer { outPtr in
+                            Decoder_Interface_Decode(nbDec, inPtr.baseAddress, outPtr.baseAddress, 0)
+                        }
+                    }
+                    decodedChunks.append(outPCM)
+                }
+            }
+        } else {
+            return
         }
-        p.scheduleBuffer(pcm, completionHandler: nil)
+
+        for samples in decodedChunks where !samples.isEmpty {
+            guard let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(samples.count)),
+                  let ch = pcm.floatChannelData?[0] else { continue }
+            pcm.frameLength = AVAudioFrameCount(samples.count)
+            for i in 0..<samples.count {
+                ch[i] = Float(samples[i]) / 32768.0
+            }
+            p.scheduleBuffer(pcm, completionHandler: nil)
+        }
     }
 
     func stop() {
@@ -137,24 +192,37 @@ final class G711RTPEngine: @unchecked Sendable {
         isRunning = false
         let eng = engine
         let p = player
+        let nbE = amrNBEnc
+        let nbD = amrNBDec
+        let wbE = amrWBEnc
+        let wbD = amrWBDec
         engine = nil
         player = nil
         converter = nil
         playbackFormat = nil
         onOutboundRTP = nil
+        amrNBEnc = nil
+        amrNBDec = nil
+        amrWBEnc = nil
+        amrWBDec = nil
         outboundAccumulator.removeAll()
         lock.unlock()
 
-        guard wasRunning else { return }
-        eng?.inputNode.removeTap(onBus: 0)
+        if let eng { eng.inputNode.removeTap(onBus: 0) }
         p?.stop()
         eng?.stop()
-        try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        if let nbE { Encoder_Interface_exit(nbE) }
+        if let nbD { Decoder_Interface_exit(nbD) }
+        if let wbE { E_IF_exit(wbE) }
+        if let wbD { D_IF_exit(wbD) }
+        if wasRunning {
+            try? AVAudioSession.sharedInstance().setActive(false, options: [.notifyOthersOnDeactivation])
+        }
     }
 
     private func processMicBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, targetFormat: AVAudioFormat) {
         let ratio = targetFormat.sampleRate / max(1, buffer.format.sampleRate)
-        let outFrames = AVAudioFrameCount(max(160, Int(Double(buffer.frameLength) * ratio) + 32))
+        let outFrames = AVAudioFrameCount(max(320, Int(Double(buffer.frameLength) * ratio) + 64))
         guard let outBuf = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outFrames) else { return }
 
         var fed = false
@@ -180,15 +248,17 @@ final class G711RTPEngine: @unchecked Sendable {
         }
         callback = cb
         let muted = isMuted
-        let pt = payloadType
+        let activeCodec = codec
+        let frameSize = activeCodec.kind.frameSamples
         for i in 0..<Int(outBuf.frameLength) {
             outboundAccumulator.append(muted ? 0 : samples[i])
         }
-        while outboundAccumulator.count >= 160 {
-            let frame = Array(outboundAccumulator.prefix(160))
-            outboundAccumulator.removeFirst(160)
-            let pkt = buildRTPPacket(samples: frame, pt: pt)
-            packetsToSend.append(pkt)
+        while outboundAccumulator.count >= frameSize {
+            let frame = Array(outboundAccumulator.prefix(frameSize))
+            outboundAccumulator.removeFirst(frameSize)
+            if let rtpPayload = encodeFrame(frame, codec: activeCodec) {
+                packetsToSend.append(buildRTPPacket(payload: rtpPayload, pt: activeCodec.payloadType, sampleStep: UInt32(frameSize)))
+            }
         }
         lock.unlock()
 
@@ -199,10 +269,44 @@ final class G711RTPEngine: @unchecked Sendable {
         }
     }
 
-    private func buildRTPPacket(samples: [Int16], pt: UInt8) -> Data {
+    private func encodeFrame(_ samples: [Int16], codec: VoWiFiAudioCodec) -> Data? {
+        switch codec.kind {
+        case .pcmu:
+            var out = Data(capacity: samples.count)
+            for s in samples { out.append(Self.linearToUlaw(s)) }
+            return out
+        case .pcma:
+            var out = Data(capacity: samples.count)
+            for s in samples { out.append(Self.linearToAlaw(s)) }
+            return out
+        case .amrNB:
+            guard let enc = amrNBEnc else { return nil }
+            var raw = [UInt8](repeating: 0, count: 64)
+            let len = samples.withUnsafeBufferPointer { sPtr in
+                raw.withUnsafeMutableBufferPointer { oPtr in
+                    Int(Encoder_Interface_Encode(enc, MR122, sPtr.baseAddress, oPtr.baseAddress, 0))
+                }
+            }
+            guard len > 0 else { return nil }
+            return Data(Self.packRFC4867(mimeFrame: Array(raw.prefix(len)), isWideband: false, octetAligned: codec.octetAligned))
+        case .amrWB:
+            guard let enc = amrWBEnc else { return nil }
+            var raw = [UInt8](repeating: 0, count: 80)
+            // Mode 8 = 23.85 kbps (widely supported HD VoWiFi rate)
+            let len = samples.withUnsafeBufferPointer { sPtr in
+                raw.withUnsafeMutableBufferPointer { oPtr in
+                    Int(E_IF_encode(enc, 8, sPtr.baseAddress, oPtr.baseAddress, 0))
+                }
+            }
+            guard len > 0 else { return nil }
+            return Data(Self.packRFC4867(mimeFrame: Array(raw.prefix(len)), isWideband: true, octetAligned: codec.octetAligned))
+        }
+    }
+
+    private func buildRTPPacket(payload: Data, pt: UInt8, sampleStep: UInt32) -> Data {
         seq &+= 1
-        timestamp &+= 160
-        var pkt = Data(capacity: 12 + samples.count)
+        timestamp &+= sampleStep
+        var pkt = Data(capacity: 12 + payload.count)
         pkt.append(0x80) // V=2
         pkt.append(pt & 0x7F)
         pkt.append(UInt8(seq >> 8))
@@ -215,10 +319,164 @@ final class G711RTPEngine: @unchecked Sendable {
         pkt.append(UInt8((ssrc >> 16) & 0xFF))
         pkt.append(UInt8((ssrc >> 8) & 0xFF))
         pkt.append(UInt8(ssrc & 0xFF))
-        for s in samples {
-            pkt.append(pt == 8 ? Self.linearToAlaw(s) : Self.linearToUlaw(s))
-        }
+        pkt.append(payload)
         return pkt
+    }
+
+    // MARK: - RFC 4867 AMR / AMR-WB Packetizer & Depacketizer
+
+    private static func packRFC4867(mimeFrame: [UInt8], isWideband: Bool, octetAligned: Bool) -> [UInt8] {
+        guard !mimeFrame.isEmpty else { return [] }
+        let toc = mimeFrame[0]
+        let ft = Int((toc >> 3) & 0x0F)
+        let q = Int((toc >> 2) & 0x01)
+        let bitTable = isWideband ? amrWBBits : amrNBBits
+        let speechBits = (ft < bitTable.count) ? bitTable[ft] : 0
+        let speechBytes = Array(mimeFrame.dropFirst())
+
+        if octetAligned {
+            var out: [UInt8] = [0xF0, UInt8((ft << 3) | (q << 2))] // CMR=15 (no request), F=0
+            out.append(contentsOf: speechBytes)
+            return out
+        } else {
+            var writer = BitWriter()
+            writer.append(value: 0x0F, bits: 4) // CMR = 15
+            writer.append(value: 0, bits: 1)    // F = 0 (last frame)
+            writer.append(value: UInt32(ft), bits: 4)
+            writer.append(value: UInt32(q), bits: 1)
+            writer.appendBytes(speechBytes, totalBits: speechBits)
+            return writer.finish()
+        }
+    }
+
+    private static func unpackRFC4867(payload: [UInt8], isWideband: Bool, octetAligned: Bool) -> [[UInt8]] {
+        guard payload.count >= 2 else { return [] }
+        let bitTable = isWideband ? amrWBBits : amrNBBits
+        var frames: [[UInt8]] = []
+
+        if octetAligned {
+            // Byte 0: CMR(4) | reserved(4)
+            var idx = 1
+            var tocs: [(ft: Int, q: Int)] = []
+            while idx < payload.count {
+                let toc = payload[idx]
+                idx += 1
+                let f = (toc & 0x80) != 0
+                let ft = Int((toc >> 3) & 0x0F)
+                let q = Int((toc >> 2) & 0x01)
+                tocs.append((ft, q))
+                if !f { break }
+            }
+            for entry in tocs {
+                let bits = (entry.ft < bitTable.count) ? bitTable[entry.ft] : 0
+                let byteLen = (bits + 7) / 8
+                guard idx + byteLen <= payload.count else { break }
+                var mime: [UInt8] = [UInt8((entry.ft << 3) | (entry.q << 2))]
+                if byteLen > 0 {
+                    mime.append(contentsOf: payload[idx..<(idx + byteLen)])
+                }
+                idx += byteLen
+                frames.append(mime)
+            }
+        } else {
+            var reader = BitReader(bytes: payload)
+            _ = reader.read(bits: 4) // CMR
+            var tocs: [(ft: Int, q: Int)] = []
+            while reader.remainingBits >= 6 {
+                let f = reader.read(bits: 1)
+                let ft = Int(reader.read(bits: 4))
+                let q = Int(reader.read(bits: 1))
+                tocs.append((ft, q))
+                if f == 0 { break }
+            }
+            for entry in tocs {
+                let bits = (entry.ft < bitTable.count) ? bitTable[entry.ft] : 0
+                guard reader.remainingBits >= bits else { break }
+                var mime: [UInt8] = [UInt8((entry.ft << 3) | (entry.q << 2))]
+                if bits > 0 {
+                    mime.append(contentsOf: reader.readBytes(totalBits: bits))
+                }
+                frames.append(mime)
+            }
+        }
+        return frames
+    }
+
+    private struct BitWriter {
+        private var bytes: [UInt8] = []
+        private var cur: UInt8 = 0
+        private var bitPos = 0
+
+        mutating func append(value: UInt32, bits: Int) {
+            for i in stride(from: bits - 1, through: 0, by: -1) {
+                let bit = UInt8((value >> i) & 1)
+                cur = (cur << 1) | bit
+                bitPos += 1
+                if bitPos == 8 {
+                    bytes.append(cur)
+                    cur = 0
+                    bitPos = 0
+                }
+            }
+        }
+
+        mutating func appendBytes(_ src: [UInt8], totalBits: Int) {
+            var emitted = 0
+            for byte in src {
+                for i in stride(from: 7, through: 0, by: -1) {
+                    if emitted >= totalBits { return }
+                    let bit = (byte >> i) & 1
+                    cur = (cur << 1) | bit
+                    bitPos += 1
+                    emitted += 1
+                    if bitPos == 8 {
+                        bytes.append(cur)
+                        cur = 0
+                        bitPos = 0
+                    }
+                }
+            }
+        }
+
+        mutating func finish() -> [UInt8] {
+            if bitPos > 0 {
+                cur <<= (8 - bitPos)
+                bytes.append(cur)
+            }
+            return bytes
+        }
+    }
+
+    private struct BitReader {
+        private let bytes: [UInt8]
+        private var bitOffset = 0
+        var remainingBits: Int { bytes.count * 8 - bitOffset }
+
+        init(bytes: [UInt8]) { self.bytes = bytes }
+
+        mutating func read(bits: Int) -> UInt32 {
+            var out: UInt32 = 0
+            for _ in 0..<bits {
+                let byteIdx = bitOffset / 8
+                let shift = 7 - (bitOffset % 8)
+                let bit = (byteIdx < bytes.count) ? ((bytes[byteIdx] >> shift) & 1) : 0
+                out = (out << 1) | UInt32(bit)
+                bitOffset += 1
+            }
+            return out
+        }
+
+        mutating func readBytes(totalBits: Int) -> [UInt8] {
+            let outLen = (totalBits + 7) / 8
+            var out = [UInt8](repeating: 0, count: outLen)
+            for i in 0..<totalBits {
+                let bit = UInt8(read(bits: 1))
+                let byteIdx = i / 8
+                let shift = 7 - (i % 8)
+                out[byteIdx] |= (bit << shift)
+            }
+            return out
+        }
     }
 
     // MARK: - ITU-T G.711 μ-law & A-law

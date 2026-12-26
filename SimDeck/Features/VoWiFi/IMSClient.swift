@@ -160,7 +160,7 @@ final class IMSClient: @unchecked Sendable {
     private var activeCallRemoteTarget: String = ""
     private var activeCallRemoteIP: String = ""
     private var activeCallRemoteRTPPort: UInt16 = 0
-    private var activeCallPayloadType: UInt8 = 0
+    private var activeCallCodec: VoWiFiAudioCodec = .defaultPCMU
     private var activeCallLocalRTPPort: UInt16 = 0
     private var activeCallCSeq: Int = 1
     private var activeCallBranch: String = ""
@@ -812,7 +812,7 @@ final class IMSClient: @unchecked Sendable {
         let fromHeader = "<\(prefURI)>;tag=\(newFromTag)"
         let toHeader = "<\(reqURI)>"
 
-        let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: rtpPort, payloadTypes: [0, 8])
+        let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: rtpPort, answerCodec: nil)
         let sdpData = Data(sdp.utf8)
 
         var lines = [
@@ -825,6 +825,7 @@ final class IMSClient: @unchecked Sendable {
             "CSeq: 1 INVITE",
             "Contact: <sip:\(identity.imsi)@\(hostToken):\(viaPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"",
             "Accept-Contact: *;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"",
+            "P-Preferred-Service: urn:urn-7:3gpp-service.ims.icsi.mmtel",
             "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, NOTIFY",
             "P-Preferred-Identity: <\(prefURI)>",
             "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
@@ -853,7 +854,7 @@ final class IMSClient: @unchecked Sendable {
             activeCallRemoteTarget = reqURI
             activeCallRemoteIP = ""
             activeCallRemoteRTPPort = 0
-            activeCallPayloadType = 0
+            activeCallCodec = .defaultPCMU
             activeCallLocalRTPPort = rtpPort
             activeCallCSeq = 1
             activeCallBranch = newBranch
@@ -878,7 +879,7 @@ final class IMSClient: @unchecked Sendable {
 
     /// Answers a pending incoming SIP INVITE with 200 OK + SDP and starts bidirectional RTP.
     func answerIncomingCall() async throws {
-        guard let snap = withCallLock({ () -> (headers: [String: String], callID: String, localRTP: UInt16, pt: UInt8, remoteIP: String, remotePort: UInt16, toTag: String, number: String, cb: (@Sendable (VoWiFiCallState) -> Void)?)? in
+        guard let snap = withCallLock({ () -> (headers: [String: String], callID: String, localRTP: UInt16, codec: VoWiFiAudioCodec, remoteIP: String, remotePort: UInt16, toTag: String, number: String, cb: (@Sendable (VoWiFiCallState) -> Void)?)? in
             guard let headers = activeIncomingInviteHeaders,
                   let callIDVal = activeCallID,
                   !activeCallConnected else {
@@ -887,14 +888,14 @@ final class IMSClient: @unchecked Sendable {
             let toTag = activeCallToTag ?? String(UUID().uuidString.prefix(8)).lowercased()
             activeCallToTag = toTag
             activeCallConnected = true
-            return (headers, callIDVal, activeCallLocalRTPPort, activeCallPayloadType, activeCallRemoteIP, activeCallRemoteRTPPort, toTag, activeCallNumber, onCallStateChanged)
+            return (headers, callIDVal, activeCallLocalRTPPort, activeCallCodec, activeCallRemoteIP, activeCallRemoteRTPPort, toTag, activeCallNumber, onCallStateChanged)
         }) else {
             throw IMSClientError.missingConfig("当前无待接听来电")
         }
         let headers = snap.headers
         let callIDVal = snap.callID
         let localRTP = snap.localRTP
-        let pt = snap.pt
+        let codec = snap.codec
         let remoteIP = snap.remoteIP
         let remotePort = snap.remotePort
         let toTag = snap.toTag
@@ -903,7 +904,7 @@ final class IMSClient: @unchecked Sendable {
 
         let hostToken = activeUseIPv6 ? "[\(activeLocalIP)]" : activeLocalIP
         let viaPort = activeGm != nil ? clientPortS : localPort
-        let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: localRTP, payloadTypes: [Int(pt)])
+        let sdp = buildSDP(localIP: activeLocalIP, useIPv6: activeUseIPv6, rtpPort: localRTP, answerCodec: codec)
         let sdpData = Data(sdp.utf8)
 
         var toHdr = headers["to"] ?? "<\(activeIMPU)>"
@@ -932,8 +933,8 @@ final class IMSClient: @unchecked Sendable {
         packet.append(sdpData)
 
         try await sendSIPDatagram(packet, label: "SIP 200 OK (INVITE)")
-        log("✅ 已接听来电 \(number)，启动 RTP 音频 (\(remoteIP):\(remotePort), PT=\(pt))")
-        startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, payloadType: pt)
+        log("✅ 已接听来电 \(number)，启动 \(codec.displayName) RTP (\(remoteIP):\(remotePort))")
+        startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, codec: codec)
         cb?(.connected(number, Date()))
     }
 
@@ -1062,7 +1063,7 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
-    private func startRTPMedia(remoteIP: String, remotePort: UInt16, payloadType: UInt8) {
+    private func startRTPMedia(remoteIP: String, remotePort: UInt16, codec: VoWiFiAudioCodec) {
         guard !remoteIP.isEmpty, remotePort > 0 else {
             log("⚠️ SDP 缺少远端 RTP 地址，跳过音频启动")
             return
@@ -1073,7 +1074,7 @@ final class IMSClient: @unchecked Sendable {
             return (activeCallLocalRTPPort, activeLocalIP, activeUseIPv6)
         }
 
-        rtpEngine.start(payloadType: payloadType) { [weak self] rtpPacket in
+        rtpEngine.start(codec: codec) { [weak self] rtpPacket in
             guard let self else { return }
             self.sendRTPPacket(rtpPacket, localIP: params.localIP, localPort: params.localRTP, remoteIP: remoteIP, remotePort: remotePort, useIPv6: params.useIPv6)
         }
@@ -1101,36 +1102,58 @@ final class IMSClient: @unchecked Sendable {
         }
     }
 
-    private func buildSDP(localIP: String, useIPv6: Bool, rtpPort: UInt16, payloadTypes: [Int]) -> String {
+    private func buildSDP(localIP: String, useIPv6: Bool, rtpPort: UInt16, answerCodec: VoWiFiAudioCodec?) -> String {
         let addrType = useIPv6 ? "IP6" : "IP4"
-        let pts = payloadTypes.map { String($0) } + ["101"]
         var lines = [
             "v=0",
             "o=- \(UInt32.random(in: 10000...999999)) 1 IN \(addrType) \(localIP)",
             "s=SimDeck VoWiFi",
             "c=IN \(addrType) \(localIP)",
-            "t=0 0",
-            "m=audio \(rtpPort) RTP/AVP \(pts.joined(separator: " "))"
+            "b=AS:80",
+            "t=0 0"
         ]
-        if payloadTypes.contains(0) {
-            lines.append("a=rtpmap:0 PCMU/8000")
-        }
-        if payloadTypes.contains(8) {
+        if let c = answerCodec {
+            let rate = Int(c.kind.sampleRate)
+            lines.append("m=audio \(rtpPort) RTP/AVP \(c.payloadType) 101")
+            lines.append("b=AS:\(c.kind == .amrWB ? 49 : (c.kind == .amrNB ? 37 : 80))")
+            lines.append("b=RS:0")
+            lines.append("b=RR:0")
+            lines.append("a=rtpmap:\(c.payloadType) \(c.kind.rawValue)/\(rate)")
+            if c.kind == .amrWB || c.kind == .amrNB {
+                lines.append("a=fmtp:\(c.payloadType) mode-change-capability=2;max-red=0;octet-align=\(c.octetAligned ? 1 : 0)")
+            }
+        } else {
+            lines.append("m=audio \(rtpPort) RTP/AVP 104 105 102 103 8 0 101")
+            lines.append("b=AS:80")
+            lines.append("b=RS:0")
+            lines.append("b=RR:0")
+            lines.append("a=rtpmap:104 AMR-WB/16000")
+            lines.append("a=fmtp:104 mode-change-capability=2;max-red=0;octet-align=1")
+            lines.append("a=rtpmap:105 AMR-WB/16000")
+            lines.append("a=fmtp:105 mode-change-capability=2;max-red=0;octet-align=0")
+            lines.append("a=rtpmap:102 AMR/8000")
+            lines.append("a=fmtp:102 mode-change-capability=2;max-red=0;octet-align=1")
+            lines.append("a=rtpmap:103 AMR/8000")
+            lines.append("a=fmtp:103 mode-change-capability=2;max-red=0;octet-align=0")
             lines.append("a=rtpmap:8 PCMA/8000")
+            lines.append("a=rtpmap:0 PCMU/8000")
         }
         lines.append("a=rtpmap:101 telephone-event/8000")
         lines.append("a=fmtp:101 0-16")
         lines.append("a=ptime:20")
+        lines.append("a=maxptime:240")
         lines.append("a=sendrecv")
         lines.append("")
         return lines.joined(separator: "\r\n")
     }
 
-    private func parseSDP(_ sdp: String) -> (ip: String, port: UInt16, payloadType: UInt8)? {
+    private func parseSDP(_ sdp: String) -> (ip: String, port: UInt16, codec: VoWiFiAudioCodec)? {
         var sessionIP: String?
         var mediaIP: String?
         var audioPort: UInt16 = 0
-        var chosenPT: UInt8 = 0
+        var offeredPTs: [UInt8] = []
+        var rtpmap: [UInt8: String] = [:]
+        var fmtp: [UInt8: String] = [:]
         var inAudio = false
 
         for rawLine in sdp.components(separatedBy: CharacterSet.newlines) {
@@ -1147,22 +1170,54 @@ final class IMSClient: @unchecked Sendable {
                     let parts = line.split(separator: " ")
                     if parts.count >= 4, let p = UInt16(parts[1]) {
                         audioPort = p
-                        let offered = parts[3...].compactMap { UInt8($0) }
-                        if offered.contains(0) {
-                            chosenPT = 0
-                        } else if offered.contains(8) {
-                            chosenPT = 8
-                        } else if let first = offered.first {
-                            chosenPT = first
-                        }
+                        offeredPTs = parts[3...].compactMap { UInt8($0) }
                     }
                 } else {
                     inAudio = false
                 }
+            } else if inAudio, line.hasPrefix("a=rtpmap:") {
+                let body = line.dropFirst("a=rtpmap:".count)
+                let parts = body.split(separator: " ", maxSplits: 1)
+                if parts.count == 2, let pt = UInt8(parts[0]) {
+                    rtpmap[pt] = String(parts[1]).uppercased()
+                }
+            } else if inAudio, line.hasPrefix("a=fmtp:") {
+                let body = line.dropFirst("a=fmtp:".count)
+                let parts = body.split(separator: " ", maxSplits: 1)
+                if parts.count == 2, let pt = UInt8(parts[0]) {
+                    fmtp[pt] = String(parts[1]).lowercased()
+                }
             }
         }
         guard let ip = mediaIP ?? sessionIP, audioPort > 0 else { return nil }
-        return (ip, audioPort, chosenPT)
+
+        func makeCodec(pt: UInt8) -> VoWiFiAudioCodec? {
+            if let mapping = rtpmap[pt] {
+                let aligned = (fmtp[pt] ?? "").contains("octet-align=1")
+                if mapping.hasPrefix("AMR-WB/") {
+                    return VoWiFiAudioCodec(kind: .amrWB, payloadType: pt, octetAligned: aligned)
+                }
+                if mapping.hasPrefix("AMR/") {
+                    return VoWiFiAudioCodec(kind: .amrNB, payloadType: pt, octetAligned: aligned)
+                }
+                if mapping.hasPrefix("PCMA/") {
+                    return VoWiFiAudioCodec(kind: .pcma, payloadType: pt, octetAligned: true)
+                }
+                if mapping.hasPrefix("PCMU/") {
+                    return VoWiFiAudioCodec(kind: .pcmu, payloadType: pt, octetAligned: true)
+                }
+            } else if pt == 8 {
+                return VoWiFiAudioCodec(kind: .pcma, payloadType: 8, octetAligned: true)
+            } else if pt == 0 {
+                return VoWiFiAudioCodec(kind: .pcmu, payloadType: 0, octetAligned: true)
+            }
+            return nil
+        }
+
+        let candidates = offeredPTs.compactMap { makeCodec(pt: $0) }
+        let priority: [VoWiFiCodecKind] = [.amrWB, .amrNB, .pcma, .pcmu]
+        let chosen = priority.compactMap { kind in candidates.first(where: { $0.kind == kind }) }.first ?? .defaultPCMU
+        return (ip, audioPort, chosen)
     }
 
     /// Sends an SMS over IP (3GPP TS 24.011 RP-DATA wrapping TS 23.040 SMS-SUBMIT).
@@ -1573,11 +1628,11 @@ final class IMSClient: @unchecked Sendable {
         if !sdpText.isEmpty, let parsedSDP = parseSDP(sdpText) {
             activeCallRemoteIP = parsedSDP.ip
             activeCallRemoteRTPPort = parsedSDP.port
-            activeCallPayloadType = parsedSDP.payloadType
+            activeCallCodec = parsedSDP.codec
         }
         let remoteIP = activeCallRemoteIP
         let remotePort = activeCallRemoteRTPPort
-        let pt = activeCallPayloadType
+        let codec = activeCallCodec
         let remoteTarget = activeCallRemoteTarget
         let fromHdr = activeCallFromHeader
         let toHdr = activeCallToHeader
@@ -1592,7 +1647,7 @@ final class IMSClient: @unchecked Sendable {
         callLock.unlock()
 
         if code == 180 || code == 183 {
-            let sdpInfo = !remoteIP.isEmpty ? " SDP=\(remoteIP):\(remotePort) PT=\(pt)" : ""
+            let sdpInfo = !remoteIP.isEmpty ? " SDP=\(remoteIP):\(remotePort) \(codec.displayName)" : ""
             let reqHdr = headers["require"].map { " Require=\($0)" } ?? ""
             log("📞 对方振铃中 (\(code) \(reason))\(sdpInfo)\(reqHdr)")
             cb?(.ringing(number))
@@ -1601,8 +1656,8 @@ final class IMSClient: @unchecked Sendable {
 
         if code == 200 && !alreadyConnected {
             sendCallACK(callID: callIDVal, remoteTarget: remoteTarget, fromHdr: fromHdr, toHdr: toHdr, cseq: origCSeq, route: recRoute, branch: nil)
-            log("✅ 呼叫已接通，启动 G.711 RTP (\(remoteIP):\(remotePort), PT=\(pt))")
-            startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, payloadType: pt)
+            log("✅ 呼叫已接通，启动 \(codec.displayName) RTP (\(remoteIP):\(remotePort))")
+            startRTPMedia(remoteIP: remoteIP, remotePort: remotePort, codec: codec)
             cb?(.connected(number, Date()))
             return
         }
@@ -1656,7 +1711,7 @@ final class IMSClient: @unchecked Sendable {
         activeCallRemoteTarget = remoteTarget
         activeCallRemoteIP = parsedSDP?.ip ?? ""
         activeCallRemoteRTPPort = parsedSDP?.port ?? 0
-        activeCallPayloadType = parsedSDP?.payloadType ?? 0
+        activeCallCodec = parsedSDP?.codec ?? .defaultPCMU
         activeCallLocalRTPPort = localRTP
         activeCallNumber = caller
         activeCallConnected = false
@@ -1666,7 +1721,7 @@ final class IMSClient: @unchecked Sendable {
         let cb = onCallStateChanged
         callLock.unlock()
 
-        log("📲 收到来电：\(caller) (RTP \(parsedSDP?.ip ?? "—"):\(parsedSDP?.port ?? 0), PT=\(parsedSDP?.payloadType ?? 0))")
+        log("📲 收到来电：\(caller) (RTP \(parsedSDP?.ip ?? "—"):\(parsedSDP?.port ?? 0), \(parsedSDP?.codec.displayName ?? "—"))")
         var ringingHeaders = headers
         ringingHeaders["to"] = toHdr
         sendStatusResponse(code: 180, reason: "Ringing", headers: ringingHeaders)

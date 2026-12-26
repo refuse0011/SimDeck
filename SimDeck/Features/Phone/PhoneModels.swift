@@ -1,5 +1,37 @@
 import Foundation
 
+enum VoWiFiCodecKind: String, Equatable, Sendable {
+    case amrWB = "AMR-WB"
+    case amrNB = "AMR"
+    case pcma = "PCMA"
+    case pcmu = "PCMU"
+
+    var sampleRate: Double {
+        self == .amrWB ? 16000 : 8000
+    }
+
+    var frameSamples: Int {
+        self == .amrWB ? 320 : 160
+    }
+}
+
+struct VoWiFiAudioCodec: Equatable, Sendable {
+    let kind: VoWiFiCodecKind
+    let payloadType: UInt8
+    let octetAligned: Bool
+
+    static let defaultPCMU = VoWiFiAudioCodec(kind: .pcmu, payloadType: 0, octetAligned: true)
+
+    var displayName: String {
+        switch kind {
+        case .amrWB, .amrNB:
+            return "\(kind.rawValue) (\(Int(kind.sampleRate))Hz, octet-align=\(octetAligned ? 1 : 0), PT=\(payloadType))"
+        case .pcma, .pcmu:
+            return "\(kind.rawValue) (8kHz, PT=\(payloadType))"
+        }
+    }
+}
+
 enum VoWiFiCallState: Equatable {
     case idle
     case calling(String)

@@ -72,7 +72,7 @@ struct PhoneView: View {
                 Text(voWiFiManager.currentPhoneNumber.isEmpty ? "Wi-Fi Calling 语音" : voWiFiManager.currentPhoneNumber)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                Text(voWiFiManager.isEnabled ? "SIP INVITE + G.711 RTP 已就绪" : "请先在「读卡器」开启 Wi-Fi 通话")
+                Text(voWiFiManager.isEnabled ? "AMR-WB / AMR / G.711 已就绪" : "请先在「读卡器」开启 Wi-Fi 通话")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -181,7 +181,7 @@ struct PhoneView: View {
     private var activeCallSubtitle: String {
         if case .connected(_, let start) = voWiFiManager.callState {
             let elapsed = max(0, Int(now.timeIntervalSince(start)))
-            return String(format: "%02d:%02d · G.711 RTP", elapsed / 60, elapsed % 60)
+            return String(format: "%02d:%02d · VoWiFi RTP", elapsed / 60, elapsed % 60)
         }
         return voWiFiManager.callState.statusLabel
     }
