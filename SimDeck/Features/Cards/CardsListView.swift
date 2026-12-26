@@ -11,6 +11,7 @@ struct CardsListView: View {
     @State private var editingMetaCard: SimCardRecord?
     @State private var confirmingKeepAliveCard: SimCardRecord?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
+    @ObservedObject private var iconStore = CarrierIconStore.shared
     private let successHaptic = UINotificationFeedbackGenerator()
 
     private var filteredCards: [SimCardRecord] {
@@ -46,6 +47,7 @@ struct CardsListView: View {
                                     SimCardRow(
                                         card: card,
                                         metadataStore: metadataStore,
+                                        iconStore: iconStore,
                                         onKeepAlive: {
                                             confirmingKeepAliveCard = card
                                         }
@@ -168,6 +170,7 @@ struct CardsListView: View {
 private struct SimCardRow: View {
     let card: SimCardRecord
     @ObservedObject var metadataStore: ProfileMetadataStore
+    @ObservedObject var iconStore: CarrierIconStore
     let onKeepAlive: () -> Void
 
     private var meta: ProfileMetadata? {
@@ -197,18 +200,13 @@ private struct SimCardRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            if let flag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines), !flag.isEmpty {
-                Circle()
-                    .fill(Color.accentColor.opacity(0.10))
-                    .frame(width: 40, height: 40)
-                    .overlay(Text(flag).font(.title3))
-            } else {
-                SimDeckIconBadge(
-                    systemImage: "simcard.fill",
-                    colors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green]),
-                    size: 40
-                )
-            }
+            let savedFlag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines)
+            CarrierIconView(
+                iconURL: iconStore.iconURL(forKey: card.id.uuidString),
+                size: 42,
+                fallbackFlag: savedFlag,
+                fallbackColors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green])
+            )
             VStack(alignment: .leading, spacing: 5) {
                 HStack {
                     Text(displayTitle)
@@ -285,11 +283,19 @@ private struct AddSimCardSheet: View {
     @State private var countryCode = ""
     @State private var kind: SimCardKind = .eSIM
     @State private var hasExpiry = true
-    @State private var renewalCycleDays = 90
+    @State private var renewalCycleText = "90"
     @State private var expiryDate = Calendar.current.date(byAdding: .day, value: 90, to: Date()) ?? Date()
-    @State private var reminderLeadDays = 7
+    @State private var reminderLeadText = "7"
     @State private var enableReminder = true
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
+
+    private var renewalCycleDays: Int {
+        max(1, min(3650, Int(renewalCycleText.filter(\.isNumber)) ?? 90))
+    }
+
+    private var reminderLeadDays: Int {
+        max(1, min(365, Int(reminderLeadText.filter(\.isNumber)) ?? 7))
+    }
 
     var body: some View {
         NavigationStack {
@@ -314,15 +320,24 @@ private struct AddSimCardSheet: View {
                 Section("保号与提醒") {
                     Toggle("设置到期日", isOn: $hasExpiry)
                     if hasExpiry {
-                        Stepper("保号周期：\(renewalCycleDays) 天", value: $renewalCycleDays, in: 1...730)
-                            .onChange(of: renewalCycleDays) { _, newDays in
-                                expiryDate = Calendar.current.date(byAdding: .day, value: newDays, to: Date()) ?? expiryDate
-                            }
+                        LabeledContent("保号周期（天）") {
+                            TextField("输入天数", text: $renewalCycleText)
+                                .keyboardType(.numberPad)
+                                .multilineTextAlignment(.trailing)
+                                .font(.body.monospacedDigit())
+                                .onChange(of: renewalCycleText) { _, newVal in
+                                    let digits = newVal.filter(\.isNumber)
+                                    if digits != newVal { renewalCycleText = digits }
+                                    if let d = Int(digits), d >= 1, d <= 3650 {
+                                        expiryDate = Calendar.current.date(byAdding: .day, value: d, to: Date()) ?? expiryDate
+                                    }
+                                }
+                        }
                         ScrollView(.horizontal, showsIndicators: false) {
                             HStack(spacing: 8) {
                                 ForEach(cyclePresets, id: \.self) { preset in
                                     Button("\(preset)天") {
-                                        renewalCycleDays = preset
+                                        renewalCycleText = String(preset)
                                     }
                                     .font(.caption.weight(.medium))
                                     .padding(.horizontal, 10)
@@ -337,7 +352,16 @@ private struct AddSimCardSheet: View {
                         DatePicker("到期日期", selection: $expiryDate, displayedComponents: .date)
                         Toggle("开启本地通知提醒", isOn: $enableReminder)
                         if enableReminder {
-                            Stepper("提前 \(reminderLeadDays) 天提醒", value: $reminderLeadDays, in: 1...60)
+                            LabeledContent("提前提醒（天）") {
+                                TextField("天数", text: $reminderLeadText)
+                                    .keyboardType(.numberPad)
+                                    .multilineTextAlignment(.trailing)
+                                    .font(.body.monospacedDigit())
+                                    .onChange(of: reminderLeadText) { _, newVal in
+                                        let digits = newVal.filter(\.isNumber)
+                                        if digits != newVal { reminderLeadText = digits }
+                                    }
+                            }
                         }
                     }
                 }
@@ -371,6 +395,13 @@ private struct AddSimCardSheet: View {
         modelContext.insert(card)
         Task {
             await container.reminderScheduler.scheduleReminder(for: card)
+            if !card.carrier.isEmpty {
+                await CarrierIconStore.shared.fetchAndAssignIfNeeded(
+                    forKey: card.id.uuidString,
+                    carrier: card.carrier,
+                    countryCode: card.countryCode
+                )
+            }
         }
         dismiss()
     }

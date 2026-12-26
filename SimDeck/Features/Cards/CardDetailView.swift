@@ -6,10 +6,17 @@ struct CardDetailView: View {
     @EnvironmentObject private var container: AppContainer
     @Bindable var card: SimCardRecord
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
+    @ObservedObject private var iconStore = CarrierIconStore.shared
 
     @State private var showingAddBill = false
     @State private var showKeepAliveAlert = false
     @State private var lastKeepAliveTS: Double = 0
+    @State private var cycleDaysText: String = ""
+    @State private var leadDaysText: String = ""
+    @State private var showIconPicker = false
+    @State private var iconSearchQuery = ""
+    @State private var iconCandidates: [AppStoreIconCandidate] = []
+    @State private var isSearchingIcons = false
     private let cyclePresets = [30, 60, 90, 120, 180, 365]
     private let successHaptic = UINotificationFeedbackGenerator()
 
@@ -25,23 +32,25 @@ struct CardDetailView: View {
         Form {
             Section {
                 HStack(spacing: 14) {
-                    if let flag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines), !flag.isEmpty {
-                        Circle()
-                            .fill(Color.accentColor.opacity(0.12))
-                            .frame(width: 52, height: 52)
-                            .overlay(Text(flag).font(.system(size: 28)))
-                    } else {
-                        SimDeckIconBadge(
-                            systemImage: "simcard.fill",
-                            colors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green]),
-                            size: 52
+                    let savedFlag = meta?.flag.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Button {
+                        iconSearchQuery = card.carrier.isEmpty ? card.nickname : card.carrier
+                        showIconPicker = true
+                        Task { await searchCarrierIcons() }
+                    } label: {
+                        CarrierIconView(
+                            iconURL: iconStore.iconURL(forKey: card.id.uuidString),
+                            size: 56,
+                            fallbackFlag: savedFlag,
+                            fallbackColors: card.kind == .eSIM ? [.indigo, .blue] : (card.kind == .removableESIM ? [.blue, .cyan] : [.teal, .green])
                         )
                     }
+                    .buttonStyle(SimDeckPressButtonStyle())
                     VStack(alignment: .leading, spacing: 4) {
                         Text(card.nickname)
                             .font(.title3.weight(.semibold))
                             .lineLimit(1)
-                        Text(meta?.carrier.isEmpty == false ? meta!.carrier : (card.carrier.isEmpty ? "未知运营商" : card.carrier))
+                        Text(card.carrier.isEmpty ? "未填写运营商" : card.carrier)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                         HStack(spacing: 6) {
@@ -58,31 +67,84 @@ struct CardDetailView: View {
             }
 
             Section("卡片信息") {
-                LabeledContent("运营商", value: meta?.carrier.isEmpty == false ? meta!.carrier : (card.carrier.isEmpty ? "—" : card.carrier))
-                LabeledContent("类型", value: card.kind.displayName)
-                LabeledContent("国家/地区", value: card.countryCode.isEmpty ? "—" : card.countryCode)
-                LabeledContent("号码", value: meta?.phoneNumber.isEmpty == false ? meta!.phoneNumber : (card.phoneNumber.isEmpty ? "—" : card.phoneNumber))
-                if let note = meta?.planNote.trimmingCharacters(in: .whitespacesAndNewlines), !note.isEmpty {
-                    LabeledContent("套餐备注", value: note)
+                LabeledContent("运营商图标") {
+                    Button {
+                        iconSearchQuery = card.carrier.isEmpty ? card.nickname : card.carrier
+                        showIconPicker = true
+                        Task { await searchCarrierIcons() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if isSearchingIcons {
+                                ProgressView().controlSize(.small)
+                            } else {
+                                Image(systemName: "arrow.down.app")
+                            }
+                            Text(iconStore.iconURL(forKey: card.id.uuidString) == nil ? "从 App Store 获取" : "更换图标")
+                                .font(.caption.weight(.semibold))
+                        }
+                    }
+                }
+                LabeledContent("昵称") {
+                    TextField("卡片昵称", text: $card.nickname)
+                        .multilineTextAlignment(.trailing)
+                }
+                LabeledContent("运营商") {
+                    TextField("例如 Lebara UK / VOXI", text: $card.carrier)
+                        .multilineTextAlignment(.trailing)
+                        .onChange(of: card.carrier) { _, _ in
+                            syncMetadataFromCard()
+                        }
+                }
+                Picker("卡片类型", selection: Binding(
+                    get: { card.kind },
+                    set: { card.kind = $0 }
+                )) {
+                    ForEach(SimCardKind.allCases) { item in
+                        Text(item.displayName).tag(item)
+                    }
+                }
+                LabeledContent("国家/地区") {
+                    TextField("如 UK / DE / PH", text: $card.countryCode)
+                        .multilineTextAlignment(.trailing)
+                        .textInputAutocapitalization(.characters)
+                }
+                LabeledContent("手机号码") {
+                    TextField("+44...", text: $card.phoneNumber)
+                        .multilineTextAlignment(.trailing)
+                        .keyboardType(.phonePad)
+                        .onChange(of: card.phoneNumber) { _, _ in
+                            syncMetadataFromCard()
+                        }
                 }
                 VStack(alignment: .leading, spacing: 4) {
                     Text("ICCID").font(.caption).foregroundStyle(.secondary)
-                    Text(card.iccid.isEmpty ? "—" : card.iccid)
+                    TextField("输入 ICCID", text: $card.iccid)
                         .font(.footnote.monospaced())
-                        .textSelection(.enabled)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
                 }
             }
 
             Section("保号提醒") {
-                Stepper("保号周期：\(max(1, card.renewalCycleDays)) 天", value: Binding(
-                    get: { max(1, card.renewalCycleDays) },
-                    set: { card.renewalCycleDays = $0 }
-                ), in: 1...730)
+                LabeledContent("保号周期（天）") {
+                    TextField("输入天数", text: $cycleDaysText)
+                        .keyboardType(.numberPad)
+                        .multilineTextAlignment(.trailing)
+                        .font(.body.monospacedDigit())
+                        .onChange(of: cycleDaysText) { _, newVal in
+                            let digits = newVal.filter(\.isNumber)
+                            if digits != newVal { cycleDaysText = digits }
+                            if let d = Int(digits), d >= 1, d <= 3650 {
+                                card.renewalCycleDays = d
+                            }
+                        }
+                }
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(cyclePresets, id: \.self) { preset in
                             Button("\(preset)天") {
                                 card.renewalCycleDays = preset
+                                cycleDaysText = String(preset)
                             }
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 10)
@@ -113,10 +175,20 @@ struct CardDetailView: View {
                         .onChange(of: card.autoRenewReminderEnabled) { _, _ in
                             Task { await container.reminderScheduler.scheduleReminder(for: card) }
                         }
-                    Stepper("提前 \(card.reminderLeadDays) 天", value: $card.reminderLeadDays, in: 1...60)
-                        .onChange(of: card.reminderLeadDays) { _, _ in
-                            Task { await container.reminderScheduler.scheduleReminder(for: card) }
-                        }
+                    LabeledContent("提前提醒（天）") {
+                        TextField("天数", text: $leadDaysText)
+                            .keyboardType(.numberPad)
+                            .multilineTextAlignment(.trailing)
+                            .font(.body.monospacedDigit())
+                            .onChange(of: leadDaysText) { _, newVal in
+                                let digits = newVal.filter(\.isNumber)
+                                if digits != newVal { leadDaysText = digits }
+                                if let d = Int(digits), d >= 1, d <= 365 {
+                                    card.reminderLeadDays = d
+                                    Task { await container.reminderScheduler.scheduleReminder(for: card) }
+                                }
+                            }
+                    }
                 } else {
                     Button {
                         let days = max(1, card.renewalCycleDays)
@@ -178,6 +250,92 @@ struct CardDetailView: View {
         .navigationTitle(card.nickname)
         .onAppear {
             lastKeepAliveTS = UserDefaults.standard.double(forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
+            cycleDaysText = String(max(1, card.renewalCycleDays))
+            leadDaysText = String(max(1, card.reminderLeadDays))
+            if iconStore.iconURL(forKey: card.id.uuidString) == nil, !card.carrier.isEmpty {
+                Task {
+                    await iconStore.fetchAndAssignIfNeeded(
+                        forKey: card.id.uuidString,
+                        carrier: card.carrier,
+                        countryCode: card.countryCode
+                    )
+                }
+            }
+        }
+        .sheet(isPresented: $showIconPicker) {
+            NavigationStack {
+                Form {
+                    Section("搜索 App Store 运营商 App") {
+                        HStack {
+                            TextField("例如 MyLebara / VOXI / MeinVodafone", text: $iconSearchQuery)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                            Button("搜索") {
+                                Task { await searchCarrierIcons() }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                            .disabled(iconSearchQuery.trimmingCharacters(in: .whitespaces).isEmpty || isSearchingIcons)
+                        }
+                    }
+                    Section("选择图标") {
+                        if isSearchingIcons {
+                            HStack {
+                                Spacer()
+                                ProgressView()
+                                Text("正在从 App Store 拉取…").font(.caption).foregroundStyle(.secondary)
+                                Spacer()
+                            }
+                        } else if iconCandidates.isEmpty {
+                            Text("未找到匹配图标，可换个关键词重试")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            ForEach(iconCandidates) { item in
+                                Button {
+                                    iconStore.setIconURL(item.artworkURL, forKey: card.id.uuidString)
+                                    showIconPicker = false
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        CarrierIconView(iconURL: item.artworkURL, size: 46, fallbackFlag: nil, fallbackColors: [.blue, .indigo])
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(item.trackName)
+                                                .font(.subheadline.weight(.semibold))
+                                                .foregroundStyle(.primary)
+                                            if !item.sellerName.isEmpty {
+                                                Text(item.sellerName)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
+                                        Spacer()
+                                        if iconStore.iconURL(forKey: card.id.uuidString) == item.artworkURL {
+                                            Image(systemName: "checkmark.circle.fill")
+                                                .foregroundStyle(.green)
+                                        }
+                                    }
+                                    .padding(.vertical, 2)
+                                }
+                            }
+                        }
+                    }
+                    if iconStore.iconURL(forKey: card.id.uuidString) != nil {
+                        Section {
+                            Button("移除自定义图标", role: .destructive) {
+                                iconStore.clearIcon(forKey: card.id.uuidString)
+                                showIconPicker = false
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("运营商图标 (App Store)")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { showIconPicker = false }
+                    }
+                }
+            }
         }
         .alert("确认保号", isPresented: $showKeepAliveAlert) {
             Button("取消", role: .cancel) {}
@@ -198,6 +356,25 @@ struct CardDetailView: View {
         .sheet(isPresented: $showingAddBill) {
             AddBillSheet(card: card)
         }
+    }
+
+    private func searchCarrierIcons() async {
+        isSearchingIcons = true
+        iconCandidates = await iconStore.searchIcons(
+            query: iconSearchQuery,
+            countryCode: card.countryCode,
+            limit: 8
+        )
+        isSearchingIcons = false
+    }
+
+    private func syncMetadataFromCard() {
+        let iccid = card.iccid.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !iccid.isEmpty else { return }
+        var existing = metadataStore.metadata(for: iccid) ?? ProfileMetadata()
+        existing.carrier = card.carrier
+        existing.phoneNumber = card.phoneNumber
+        metadataStore.setMetadata(existing, for: iccid)
     }
 
     private func deleteBills(at offsets: IndexSet) {
