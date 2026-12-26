@@ -484,7 +484,12 @@ final class USBSmartCardReaderManager: ObservableObject {
                     else { cont.resume(throwing: EUICCError.sessionFailed(err?.localizedDescription ?? "未知错误")) }
                 }
             }
-            defer { card.endSession() }
+            var sessionActive = true
+            defer {
+                if sessionActive {
+                    card.endSession()
+                }
+            }
 
             var stepLogs: [String] = []
 
@@ -627,6 +632,9 @@ final class USBSmartCardReaderManager: ObservableObject {
             }
 
             self.debugLogs.append(contentsOf: stepLogs)
+            // Release the download smartcard session BEFORE calling readCard() to avoid deadlocking on TKSmartCard!
+            card.endSession()
+            sessionActive = false
             self.downloadSuccess = true
             self.isDownloading = false
             await readCard(slotName: slotName)
