@@ -9,7 +9,9 @@ struct CardsListView: View {
     @State private var searchText = ""
     @State private var showingAddCard = false
     @State private var editingMetaCard: SimCardRecord?
+    @State private var confirmingKeepAliveCard: SimCardRecord?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
+    private let successHaptic = UINotificationFeedbackGenerator()
 
     private var filteredCards: [SimCardRecord] {
         let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -41,9 +43,20 @@ struct CardsListView: View {
                         Section("全部卡片 (\(filteredCards.count))") {
                             ForEach(filteredCards) { card in
                                 NavigationLink(destination: CardDetailView(card: card)) {
-                                    SimCardRow(card: card, metadataStore: metadataStore)
+                                    SimCardRow(
+                                        card: card,
+                                        metadataStore: metadataStore,
+                                        onKeepAlive: {
+                                            confirmingKeepAliveCard = card
+                                        }
+                                    )
                                 }
                                 .contextMenu {
+                                    Button {
+                                        confirmingKeepAliveCard = card
+                                    } label: {
+                                        Label("确认保号（+\(max(1, card.renewalCycleDays))天）", systemImage: "checkmark.shield")
+                                    }
                                     if !card.iccid.isEmpty {
                                         Button {
                                             editingMetaCard = card
@@ -82,6 +95,25 @@ struct CardsListView: View {
                     store: metadataStore
                 )
             }
+            .alert(
+                "确认保号",
+                isPresented: Binding(
+                    get: { confirmingKeepAliveCard != nil },
+                    set: { if !$0 { confirmingKeepAliveCard = nil } }
+                ),
+                presenting: confirmingKeepAliveCard
+            ) { card in
+                Button("取消", role: .cancel) {
+                    confirmingKeepAliveCard = nil
+                }
+                Button("确认保号") {
+                    performKeepAlive(for: card)
+                }
+            } message: { card in
+                let days = max(1, card.renewalCycleDays)
+                let newDate = Calendar.current.date(byAdding: .day, value: days, to: Date()) ?? Date()
+                Text("确认已完成「\(card.nickname)」保号？\n到期日期将按周期（\(days) 天）更新至 \(newDate.formatted(date: .abbreviated, time: .omitted))，并同步更新提醒。")
+            }
         }
     }
 
@@ -111,6 +143,19 @@ struct CardsListView: View {
         .simDeckCard(cornerRadius: 14)
     }
 
+    private func performKeepAlive(for card: SimCardRecord) {
+        let days = max(1, card.renewalCycleDays)
+        let now = Date()
+        let newExpiry = Calendar.current.date(byAdding: .day, value: days, to: now) ?? now
+        card.expiryDate = newExpiry
+        UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
+        successHaptic.notificationOccurred(.success)
+        confirmingKeepAliveCard = nil
+        Task {
+            await container.reminderScheduler.scheduleReminder(for: card)
+        }
+    }
+
     private func deleteCards(at offsets: IndexSet) {
         for idx in offsets {
             let card = filteredCards[idx]
@@ -123,6 +168,7 @@ struct CardsListView: View {
 private struct SimCardRow: View {
     let card: SimCardRecord
     @ObservedObject var metadataStore: ProfileMetadataStore
+    let onKeepAlive: () -> Void
 
     private var meta: ProfileMetadata? {
         metadataStore.metadata(for: card.iccid)
@@ -194,7 +240,7 @@ private struct SimCardRow: View {
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
-                HStack {
+                HStack(spacing: 8) {
                     Text(card.iccid.isEmpty ? "未填写 ICCID" : card.iccid)
                         .font(.caption.monospaced())
                         .foregroundStyle(.tertiary)
@@ -208,6 +254,18 @@ private struct SimCardRow: View {
                             showDot: false
                         )
                     }
+                    Button {
+                        onKeepAlive()
+                    } label: {
+                        Text("保号")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(Color.accentColor)
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.borderless)
                 }
             }
         }
@@ -227,9 +285,11 @@ private struct AddSimCardSheet: View {
     @State private var countryCode = ""
     @State private var kind: SimCardKind = .eSIM
     @State private var hasExpiry = true
+    @State private var renewalCycleDays = 90
     @State private var expiryDate = Calendar.current.date(byAdding: .day, value: 90, to: Date()) ?? Date()
     @State private var reminderLeadDays = 7
     @State private var enableReminder = true
+    private let cyclePresets = [30, 60, 90, 120, 180, 365]
 
     var body: some View {
         NavigationStack {
@@ -254,6 +314,26 @@ private struct AddSimCardSheet: View {
                 Section("保号与提醒") {
                     Toggle("设置到期日", isOn: $hasExpiry)
                     if hasExpiry {
+                        Stepper("保号周期：\(renewalCycleDays) 天", value: $renewalCycleDays, in: 1...730)
+                            .onChange(of: renewalCycleDays) { _, newDays in
+                                expiryDate = Calendar.current.date(byAdding: .day, value: newDays, to: Date()) ?? expiryDate
+                            }
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(cyclePresets, id: \.self) { preset in
+                                    Button("\(preset)天") {
+                                        renewalCycleDays = preset
+                                    }
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .background(renewalCycleDays == preset ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
+                                    .foregroundStyle(renewalCycleDays == preset ? Color.accentColor : .primary)
+                                    .clipShape(Capsule())
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
                         DatePicker("到期日期", selection: $expiryDate, displayedComponents: .date)
                         Toggle("开启本地通知提醒", isOn: $enableReminder)
                         if enableReminder {
@@ -284,6 +364,7 @@ private struct AddSimCardSheet: View {
             phoneNumber: phoneNumber.trimmingCharacters(in: .whitespaces),
             kind: kind,
             expiryDate: hasExpiry ? expiryDate : nil,
+            renewalCycleDays: renewalCycleDays,
             autoRenewReminderEnabled: hasExpiry && enableReminder,
             reminderLeadDays: reminderLeadDays
         )

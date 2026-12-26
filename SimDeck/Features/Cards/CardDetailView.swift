@@ -8,9 +8,17 @@ struct CardDetailView: View {
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
 
     @State private var showingAddBill = false
+    @State private var showKeepAliveAlert = false
+    @State private var lastKeepAliveTS: Double = 0
+    private let cyclePresets = [30, 60, 90, 120, 180, 365]
+    private let successHaptic = UINotificationFeedbackGenerator()
 
     private var meta: ProfileMetadata? {
         metadataStore.metadata(for: card.iccid)
+    }
+
+    private var lastKeepAliveDate: Date? {
+        lastKeepAliveTS > 0 ? Date(timeIntervalSince1970: lastKeepAliveTS) : nil
     }
 
     var body: some View {
@@ -66,10 +74,40 @@ struct CardDetailView: View {
             }
 
             Section("保号提醒") {
+                Stepper("保号周期：\(max(1, card.renewalCycleDays)) 天", value: Binding(
+                    get: { max(1, card.renewalCycleDays) },
+                    set: { card.renewalCycleDays = $0 }
+                ), in: 1...730)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(cyclePresets, id: \.self) { preset in
+                            Button("\(preset)天") {
+                                card.renewalCycleDays = preset
+                            }
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 5)
+                            .background(card.renewalCycleDays == preset ? Color.accentColor.opacity(0.18) : Color(.tertiarySystemFill))
+                            .foregroundStyle(card.renewalCycleDays == preset ? Color.accentColor : .primary)
+                            .clipShape(Capsule())
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+
                 if let expiry = card.expiryDate {
-                    LabeledContent("到期日期", value: expiry.formatted(date: .abbreviated, time: .omitted))
+                    DatePicker("到期日期", selection: Binding(
+                        get: { card.expiryDate ?? expiry },
+                        set: { newDate in
+                            card.expiryDate = newDate
+                            Task { await container.reminderScheduler.scheduleReminder(for: card) }
+                        }
+                    ), displayedComponents: .date)
                     if let days = card.daysUntilExpiry {
                         LabeledContent("倒计时", value: days < 0 ? "已过期 \(-days) 天" : "\(days) 天")
+                    }
+                    if let last = lastKeepAliveDate {
+                        LabeledContent("上次保号", value: last.formatted(date: .abbreviated, time: .shortened))
                     }
                     Toggle("到期前本地提醒", isOn: $card.autoRenewReminderEnabled)
                         .onChange(of: card.autoRenewReminderEnabled) { _, _ in
@@ -80,9 +118,27 @@ struct CardDetailView: View {
                             Task { await container.reminderScheduler.scheduleReminder(for: card) }
                         }
                 } else {
-                    Text("未设置到期日")
-                        .foregroundStyle(.secondary)
+                    Button {
+                        let days = max(1, card.renewalCycleDays)
+                        card.expiryDate = Calendar.current.date(byAdding: .day, value: days, to: Date())
+                        Task { await container.reminderScheduler.scheduleReminder(for: card) }
+                    } label: {
+                        Label("启用保号到期日（从今天 +\(max(1, card.renewalCycleDays)) 天）", systemImage: "calendar.badge.plus")
+                    }
                 }
+
+                Button {
+                    showKeepAliveAlert = true
+                } label: {
+                    HStack {
+                        Spacer()
+                        Label("立即保号（+\(max(1, card.renewalCycleDays)) 天）", systemImage: "checkmark.shield.fill")
+                            .fontWeight(.semibold)
+                        Spacer()
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .listRowBackground(Color.clear)
             }
 
             Section {
@@ -120,6 +176,25 @@ struct CardDetailView: View {
             }
         }
         .navigationTitle(card.nickname)
+        .onAppear {
+            lastKeepAliveTS = UserDefaults.standard.double(forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
+        }
+        .alert("确认保号", isPresented: $showKeepAliveAlert) {
+            Button("取消", role: .cancel) {}
+            Button("确认保号") {
+                let days = max(1, card.renewalCycleDays)
+                let now = Date()
+                card.expiryDate = Calendar.current.date(byAdding: .day, value: days, to: now) ?? now
+                UserDefaults.standard.set(now.timeIntervalSince1970, forKey: "simdeck.last_keepalive.\(card.id.uuidString)")
+                lastKeepAliveTS = now.timeIntervalSince1970
+                successHaptic.notificationOccurred(.success)
+                Task { await container.reminderScheduler.scheduleReminder(for: card) }
+            }
+        } message: {
+            let days = max(1, card.renewalCycleDays)
+            let newDate = Calendar.current.date(byAdding: .day, value: days, to: Date()) ?? Date()
+            Text("确认已完成「\(card.nickname)」保号？\n到期日期将按周期（\(days) 天）更新至 \(newDate.formatted(date: .abbreviated, time: .omitted))，并同步更新提醒。")
+        }
         .sheet(isPresented: $showingAddBill) {
             AddBillSheet(card: card)
         }
