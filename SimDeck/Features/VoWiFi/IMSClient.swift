@@ -824,9 +824,7 @@ final class IMSClient: @unchecked Sendable {
             "Call-ID: \(newCallID)",
             "CSeq: 1 INVITE",
             "Contact: <sip:\(identity.imsi)@\(hostToken):\(viaPort)>;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"",
-            "Accept-Contact: *;+g.3gpp.icsi-ref=\"urn%3Aurn-7%3A3gpp-service.ims.icsi.mmtel\"",
             "P-Preferred-Service: urn:urn-7:3gpp-service.ims.icsi.mmtel",
-            "Allow: INVITE, ACK, CANCEL, BYE, OPTIONS, MESSAGE, NOTIFY",
             "P-Preferred-Identity: <\(prefURI)>",
             "P-Access-Network-Info: IEEE-802.11;i-wlan-node-id=\(iWlanNodeID)",
             "Content-Type: application/sdp",
@@ -866,7 +864,7 @@ final class IMSClient: @unchecked Sendable {
             return onCallStateChanged
         }
 
-        log("📞 发起呼叫 \(cleanDest) (RTP 本地端口 \(rtpPort), SDP \(sdpData.count)B)")
+        log("📞 发起呼叫 \(cleanDest) (INVITE \(packet.count)B, SDP \(sdpData.count)B, RTP :\(rtpPort))")
         cb?(.calling(cleanDest))
         do {
             try await sendSIPDatagram(packet, label: "SIP INVITE")
@@ -1107,41 +1105,30 @@ final class IMSClient: @unchecked Sendable {
         var lines = [
             "v=0",
             "o=- \(UInt32.random(in: 10000...999999)) 1 IN \(addrType) \(localIP)",
-            "s=SimDeck VoWiFi",
+            "s=-",
             "c=IN \(addrType) \(localIP)",
-            "b=AS:80",
             "t=0 0"
         ]
         if let c = answerCodec {
             let rate = Int(c.kind.sampleRate)
             lines.append("m=audio \(rtpPort) RTP/AVP \(c.payloadType) 101")
             lines.append("b=AS:\(c.kind == .amrWB ? 49 : (c.kind == .amrNB ? 37 : 80))")
-            lines.append("b=RS:0")
-            lines.append("b=RR:0")
             lines.append("a=rtpmap:\(c.payloadType) \(c.kind.rawValue)/\(rate)")
             if c.kind == .amrWB || c.kind == .amrNB {
-                lines.append("a=fmtp:\(c.payloadType) mode-change-capability=2;max-red=0;octet-align=\(c.octetAligned ? 1 : 0)")
+                lines.append("a=fmtp:\(c.payloadType) octet-align=\(c.octetAligned ? 1 : 0)")
             }
         } else {
-            lines.append("m=audio \(rtpPort) RTP/AVP 104 105 102 103 8 0 101")
-            lines.append("b=AS:80")
-            lines.append("b=RS:0")
-            lines.append("b=RR:0")
+            // Keep SDP compact so IPv6 INVITE + Gm IPsec stays under the 1500B MTU (Lebara drops >1500B)
+            lines.append("m=audio \(rtpPort) RTP/AVP 104 102 8 101")
+            lines.append("b=AS:49")
             lines.append("a=rtpmap:104 AMR-WB/16000")
-            lines.append("a=fmtp:104 mode-change-capability=2;max-red=0;octet-align=1")
-            lines.append("a=rtpmap:105 AMR-WB/16000")
-            lines.append("a=fmtp:105 mode-change-capability=2;max-red=0;octet-align=0")
+            lines.append("a=fmtp:104 octet-align=1")
             lines.append("a=rtpmap:102 AMR/8000")
-            lines.append("a=fmtp:102 mode-change-capability=2;max-red=0;octet-align=1")
-            lines.append("a=rtpmap:103 AMR/8000")
-            lines.append("a=fmtp:103 mode-change-capability=2;max-red=0;octet-align=0")
+            lines.append("a=fmtp:102 octet-align=1")
             lines.append("a=rtpmap:8 PCMA/8000")
-            lines.append("a=rtpmap:0 PCMU/8000")
         }
         lines.append("a=rtpmap:101 telephone-event/8000")
-        lines.append("a=fmtp:101 0-16")
         lines.append("a=ptime:20")
-        lines.append("a=maxptime:240")
         lines.append("a=sendrecv")
         lines.append("")
         return lines.joined(separator: "\r\n")
