@@ -17,6 +17,7 @@ struct ReaderView: View {
     @State private var showVoWiFiLog = false
     @State private var showVoWiFiConfig = false
     @State private var showVoWiFiDiagnostics = false
+    @State private var showEPDGChecker = false
     @State private var showNotifications = false
     @State private var editingMetadataProfile: EUICCProfile?
     @ObservedObject private var metadataStore = ProfileMetadataStore.shared
@@ -127,6 +128,9 @@ struct ReaderView: View {
             }
             .sheet(isPresented: $showVoWiFiConfig) {
                 VoWiFiConfigSheet(voWiFiManager: voWiFiManager, identity: usbReader.usimIdentity)
+            }
+            .sheet(isPresented: $showEPDGChecker) {
+                EPDGCheckSheet(voWiFiManager: voWiFiManager, activeIdentity: usbReader.usimIdentity)
             }
             .sheet(isPresented: $showNotifications) {
                 NotificationsSheet(usbReader: usbReader)
@@ -377,6 +381,11 @@ struct ReaderView: View {
                         showVoWiFiLog = true
                     } label: {
                         Label("连接日志", systemImage: "doc.text")
+                    }
+                    Button {
+                        showEPDGChecker = true
+                    } label: {
+                        Label("检测 ePDG / VoWiFi 可用性", systemImage: "antenna.radiowaves.left.and.right")
                     }
                     Button {
                         showVoWiFiDiagnostics = true

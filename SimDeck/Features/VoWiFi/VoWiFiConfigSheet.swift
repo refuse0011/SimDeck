@@ -4,6 +4,7 @@ struct VoWiFiConfigSheet: View {
     @Environment(\.dismiss) private var dismiss
     @ObservedObject var voWiFiManager: VoWiFiManager
     let identity: USIMIdentity?
+    @State private var showEPDGChecker = false
 
     var body: some View {
         NavigationStack {
@@ -60,6 +61,12 @@ struct VoWiFiConfigSheet: View {
                             .disabled(identity == nil)
                         }
                     }
+                    Button {
+                        showEPDGChecker = true
+                    } label: {
+                        Label("检测号码能否拉起 Wi-Fi Calling (ePDG)", systemImage: "antenna.radiowaves.left.and.right")
+                            .font(.caption)
+                    }
                     LabeledContent("P-CSCF") {
                         TextField("留空自动获取", text: $voWiFiManager.customPCSCFOverride)
                             .multilineTextAlignment(.trailing)
@@ -108,6 +115,9 @@ struct VoWiFiConfigSheet: View {
             }
             .navigationTitle("查看 / 修改配置")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showEPDGChecker) {
+                EPDGCheckSheet(voWiFiManager: voWiFiManager, activeIdentity: identity)
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
